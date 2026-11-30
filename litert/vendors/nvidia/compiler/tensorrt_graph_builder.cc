@@ -38,17 +38,18 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
-#include "litert/c/litert_op_options.h"
-#include "litert/cc/internal/litert_op_options.h"
+#include "litert/cc/internal/litert_tfl_types.h"
 #include "litert/cc/litert_element_type.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/compiler/cc/litert_model.h"
+#include "litert/compiler/cc/litert_op_options.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
@@ -57,6 +58,7 @@
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
@@ -91,6 +93,7 @@
 namespace litert::nvidia {
 namespace {
 
+using ::litert::compiler::CompositeOptions;
 using ::litert::compiler::Op;
 using ::litert::compiler::Subgraph;
 using ::litert::compiler::Tensor;
@@ -600,27 +603,28 @@ Expected<uint32_t> GetFusedActivation(const Op& op) {
   LiteRtStatus status = kLiteRtStatusOk;
   switch (op.Code()) {
     case kLiteRtOpCodeTflAdd:
-      status = LiteRtGetAddFusedActivationOption(op.Get(), &activation);
+      status = op.ctx()->get_add_fused_activation_option(op.Get(), &activation);
       break;
     case kLiteRtOpCodeTflMul:
-      status = LiteRtGetMulFusedActivationOption(op.Get(), &activation);
+      status = op.ctx()->get_mul_fused_activation_option(op.Get(), &activation);
       break;
     case kLiteRtOpCodeTflSub:
-      status = LiteRtGetSubFusedActivationOption(op.Get(), &activation);
+      status = op.ctx()->get_sub_fused_activation_option(op.Get(), &activation);
       break;
     case kLiteRtOpCodeTflDiv:
-      status = LiteRtGetDivFusedActivationOption(op.Get(), &activation);
+      status = op.ctx()->get_div_fused_activation_option(op.Get(), &activation);
       break;
     case kLiteRtOpCodeTflFullyConnected:
-      status =
-          LiteRtGetFullyConnectedFusedActivationOption(op.Get(), &activation);
+      status = op.ctx()->get_fully_connected_fused_activation_option(
+          op.Get(), &activation);
       break;
     case kLiteRtOpCodeTflConv2d:
-      status = LiteRtGetConv2dFusedActivationOption(op.Get(), &activation);
+      status =
+          op.ctx()->get_conv_2d_fused_activation_option(op.Get(), &activation);
       break;
     case kLiteRtOpCodeTflConcatenation:
-      status =
-          LiteRtGetConcatenationFusedActivationOption(op.Get(), &activation);
+      status = op.ctx()->get_concatenation_fused_activation_option(op.Get(),
+                                                                   &activation);
       break;
     default:
       return activation;
@@ -781,8 +785,8 @@ Expected<bool> IsUnaryActivationSupported(const Op& op) {
 Expected<bool> IsGeluSupported(const Op& op) {
   LITERT_ASSIGN_OR_RETURN(bool supported, IsUnaryActivationSupported(op));
   bool approximate = false;
-  return supported && LiteRtGetGeluApproximateOption(op.Get(), &approximate) ==
-                          kLiteRtStatusOk;
+  return supported && op.ctx()->get_gelu_approximate_option(
+                          op.Get(), &approximate) == kLiteRtStatusOk;
 }
 
 Expected<bool> IsSoftmaxSupported(const Op& op) {
@@ -790,7 +794,7 @@ Expected<bool> IsSoftmaxSupported(const Op& op) {
     return false;
   }
   float beta = 1.0f;
-  if (LiteRtGetSoftmaxBetaOption(op.Get(), &beta) != kLiteRtStatusOk ||
+  if (op.ctx()->get_softmax_beta_option(op.Get(), &beta) != kLiteRtStatusOk ||
       beta != 1.0f) {
     return false;
   }
@@ -907,7 +911,8 @@ Expected<bool> IsSliceSupported(const Op& op) {
 // Myelin fusion into thousands of tiny kernels per step).
 std::string CompositeOpName(const Op& op) {
   const char* name = nullptr;
-  if (LiteRtGetSHLOCompositeOpName(op.Get(), &name) != kLiteRtStatusOk ||
+  if (op.ctx()->get_shlo_composite_op_name(op.Get(), &name) !=
+          kLiteRtStatusOk ||
       name == nullptr) {
     return "";
   }
@@ -1046,7 +1051,7 @@ std::optional<QkvNormRopeOp> ParseQkvNormRope(const Op& op) {
     return std::nullopt;
   }
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return std::nullopt;
   }
@@ -1172,7 +1177,7 @@ std::optional<SwigluGate> ParseSwiglu(const Op& op) {
     return std::nullopt;
   }
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value() ||
       options.attributes_map.value()["gate_size"].IsNull()) {
     return std::nullopt;
@@ -1202,7 +1207,7 @@ std::optional<SwigluGate> ParseSwiglu(const Op& op) {
 // A composite's boolean attribute, false when absent.
 bool CompositeBoolAttribute(const Op& op, const char* name) {
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return false;
   }
@@ -1447,7 +1452,7 @@ std::optional<QuantSdpa> ParseQuantSdpa(const Op& op) {
   // The query arrives scaled, and the caches have their sequence on axes 2
   // and 3.
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+  if (options.InitFromOp(op.ctx(), op.Get()) == kLiteRtStatusOk &&
       options.attributes_map.has_value()) {
     const auto& map = options.attributes_map.value();
     if ((!map["scale"].IsNull() && map["scale"].AsFloat() != 1.0f) ||
@@ -1532,7 +1537,7 @@ std::optional<QuantFusedSdpa> ParseQuantFusedSdpa(const Op& op) {
   }
   bool update_cache = true;
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+  if (options.InitFromOp(op.ctx(), op.Get()) == kLiteRtStatusOk &&
       options.attributes_map.has_value()) {
     const auto update = options.attributes_map.value()["update_cache"];
     if (update.IsBool()) {
@@ -1662,7 +1667,7 @@ std::optional<GeneralAttentionAttributes> ParseGeneralAttentionAttributes(
     const Op& op) {
   GeneralAttentionAttributes result;
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return result;
   }
@@ -2181,7 +2186,7 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     return std::nullopt;
   }
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return std::nullopt;
   }
@@ -2303,7 +2308,7 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
   p.rms_norm_eps = 1e-6f;
   p.scale = 1.0f;
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+  if (options.InitFromOp(op.ctx(), op.Get()) == kLiteRtStatusOk &&
       options.attributes_map.has_value()) {
     const auto& map = options.attributes_map.value();
     if (!QsaCompressRatioIsFour(map)) return std::nullopt;
@@ -2388,7 +2393,7 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   p.scale = 1.0f;
   int32_t block_topk = 512;
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+  if (options.InitFromOp(op.ctx(), op.Get()) == kLiteRtStatusOk &&
       options.attributes_map.has_value()) {
     const auto& map = options.attributes_map.value();
     if (!QsaCompressRatioIsFour(map) ||
@@ -2494,7 +2499,7 @@ std::optional<bool> PrefillCacheUpdateRingMode(const Op& op) {
     }
   }
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return std::nullopt;
   }
@@ -2657,7 +2662,7 @@ std::optional<std::pair<int32_t, int32_t>> QuantFullyConnectedShape(
   }
   uint32_t format = litert::kFullyConnectedOptionsWeightsFormatDefault;
   const auto type = op.Inputs()[1].RankedTensorType();
-  if (LiteRtGetFullyConnectedWeightsFormatOption(op.Get(), &format) !=
+  if (op.ctx()->get_fully_connected_weights_format_option(op.Get(), &format) !=
           kLiteRtStatusOk ||
       format != litert::kFullyConnectedOptionsWeightsFormatDefault || !type ||
       type->Layout().Rank() != 2) {
@@ -2750,8 +2755,10 @@ bool IsQuantBatchMatmul(const Op& op) {
   bool adj_y = false;
   const auto lhs_type = op.Inputs()[0].RankedTensorType();
   const auto rhs_type = op.Inputs()[1].RankedTensorType();
-  if (LiteRtGetBatchMatmulAdjXOption(op.Get(), &adj_x) != kLiteRtStatusOk ||
-      LiteRtGetBatchMatmulAdjYOption(op.Get(), &adj_y) != kLiteRtStatusOk ||
+  if (op.ctx()->get_batch_matmul_adj_x_option(op.Get(), &adj_x) !=
+          kLiteRtStatusOk ||
+      op.ctx()->get_batch_matmul_adj_y_option(op.Get(), &adj_y) !=
+          kLiteRtStatusOk ||
       adj_x || adj_y || !lhs_type || !rhs_type) {
     return false;
   }
@@ -2807,7 +2814,7 @@ std::optional<QuantRope> ParseQuantRope(const Op& op) {
     return std::nullopt;
   }
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return std::nullopt;
   }
@@ -2890,7 +2897,7 @@ std::optional<QuantFactorizedMlpComposite> ParseQuantFactorizedMlpComposite(
     }
   }
   CompositeOptions options;
-  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
       !options.attributes_map.has_value()) {
     return std::nullopt;
   }
@@ -2994,7 +3001,10 @@ Expected<bool> IsCompositeSupported(const Op& op) {
     if (ParseQuantSdpa(op).has_value() || ParseGeneralSdpa(op).has_value()) {
       return true;
     }
-    if (!SdpaTransposedGroup(op).has_value()) {
+    // The grouped form is lowered by the decode attention blocks
+    // (FindCompositeAttentionBlocks), which take FP16/BF16 activations only;
+    // with FP32 ones the composite is inlined and its decomposition lowered.
+    if (!Fp16ActivationsEnabled() || !SdpaTransposedGroup(op).has_value()) {
       return false;
     }
     // The caches it reads are the outputs of an in-place cache update, or
@@ -3149,7 +3159,8 @@ std::optional<Op> OneHotTableLookup(const Op& one_hot) {
       !indices_type || !selection_type || !depth || depth->size() != 1 ||
       (*depth)[0] <= 0 || ReadFloatScalar(one_hot.Inputs()[2]) != 1.0f ||
       ReadFloatScalar(one_hot.Inputs()[3]) != 0.0f ||
-      LiteRtGetOneHotAxisOption(one_hot.Get(), &axis) != kLiteRtStatusOk) {
+      one_hot.ctx()->get_one_hot_axis_option(one_hot.Get(), &axis) !=
+          kLiteRtStatusOk) {
     return std::nullopt;
   }
   const auto index_dims = indices_type->Layout().Dimensions();
@@ -3168,9 +3179,9 @@ std::optional<Op> OneHotTableLookup(const Op& one_hot) {
   bool adj_y = false;
   if (product.Code() != kLiteRtOpCodeTflBatchMatmul ||
       product.Inputs().size() != 2 || product.Outputs().size() != 1 ||
-      LiteRtGetBatchMatmulAdjXOption(product.Get(), &adj_x) !=
+      product.ctx()->get_batch_matmul_adj_x_option(product.Get(), &adj_x) !=
           kLiteRtStatusOk ||
-      LiteRtGetBatchMatmulAdjYOption(product.Get(), &adj_y) !=
+      product.ctx()->get_batch_matmul_adj_y_option(product.Get(), &adj_y) !=
           kLiteRtStatusOk ||
       adj_x || adj_y) {
     return std::nullopt;
@@ -3422,15 +3433,15 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
     return false;
   }
   uint32_t weights_format = litert::kFullyConnectedOptionsWeightsFormatDefault;
-  if (LiteRtGetFullyConnectedWeightsFormatOption(op.Get(), &weights_format) !=
-          kLiteRtStatusOk ||
+  if (op.ctx()->get_fully_connected_weights_format_option(
+          op.Get(), &weights_format) != kLiteRtStatusOk ||
       weights_format != litert::kFullyConnectedOptionsWeightsFormatDefault) {
     LogFullyConnectedReject(op, "unsupported weights format option");
     return false;
   }
   bool keep_num_dims = false;
-  if (LiteRtGetFullyConnectedKeepNumDimsOption(op.Get(), &keep_num_dims) !=
-      kLiteRtStatusOk) {
+  if (op.ctx()->get_fully_connected_keep_num_dims_option(
+          op.Get(), &keep_num_dims) != kLiteRtStatusOk) {
     LogFullyConnectedReject(op, "failed to read keep_num_dims option");
     return false;
   }
@@ -3465,7 +3476,8 @@ Expected<bool> IsConcatenationSupported(const Op& op) {
     }
   }
   int32_t axis = 0;
-  if (LiteRtGetConcatenationAxisOption(op.Get(), &axis) != kLiteRtStatusOk) {
+  if (op.ctx()->get_concatenation_axis_option(op.Get(), &axis) !=
+      kLiteRtStatusOk) {
     return false;
   }
   if (axis < 0) {
@@ -3498,6 +3510,151 @@ Expected<bool> IsSelectV2Supported(const Op& op) {
          SameElementType(op.Inputs()[1], op.Outputs()[0]);
 }
 
+// SELECT with the three inputs of one shape: SELECT_V2 without broadcasting
+// (NemotronH's Mamba2 softplus picks its linear branch this way).
+Expected<bool> IsSelectSupported(const Op& op) {
+  LITERT_ASSIGN_OR_RETURN(bool v2, IsSelectV2Supported(op));
+  if (!v2) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto cond, op.Inputs()[0].RankedTensorType());
+  for (int i = 1; i <= 2; ++i) {
+    LITERT_ASSIGN_OR_RETURN(auto value, op.Inputs()[i].RankedTensorType());
+    const auto a = cond.Layout().Dimensions();
+    const auto b = value.Layout().Dimensions();
+    if (!std::equal(a.begin(), a.end(), b.begin(), b.end())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// CUMSUM of a static float tensor along a constant axis (Mamba2's chunked
+// scan over a prefill chunk).
+Expected<bool> IsCumsumSupported(const Op& op) {
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool input_ok, IsStaticFloatTensor(op.Inputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(bool output_ok,
+                          IsStaticFloatTensor(op.Outputs()[0]));
+  if (!input_ok || !output_ok || !op.Inputs()[1].HasWeights()) {
+    return false;
+  }
+  auto axis = ReadInt32Constant(op.Inputs()[1]);
+  return axis.HasValue() && axis->size() == 1;
+}
+
+// DEPTHWISE_CONV_2D of one row (NHWC [1, 1, W, C]) by a constant filter
+// [1, 1, KW, C] with VALID padding, unit strides and dilations and depth
+// multiplier 1: Mamba2's causal conv1d over a prefill chunk, lowered as KW
+// shifted products (LowerDepthwiseConv2d).
+Expected<bool> IsDepthwiseConv2dSupported(const Op& op) {
+  if ((op.Inputs().size() != 2 && op.Inputs().size() != 3) ||
+      op.Outputs().size() != 1) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool input_ok, IsStaticFloatTensor(op.Inputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(bool output_ok,
+                          IsStaticFloatTensor(op.Outputs()[0]));
+  const Tensor filter = op.Inputs()[1];
+  if (!input_ok || !output_ok || !filter.HasWeights() ||
+      filter.ElementType() != litert::ElementType::Float32 ||
+      filter.QTypeId() != kLiteRtQuantizationNone) {
+    return false;
+  }
+  uint32_t padding = 0;
+  int32_t stride_w = 0, stride_h = 0, multiplier = 0, dilation_w = 0,
+          dilation_h = 0;
+  uint32_t activation = 0;
+  if (op.ctx()->get_depthwise_conv_2d_padding_option(op.Get(), &padding) !=
+          kLiteRtStatusOk ||
+      op.ctx()->get_depthwise_conv_2d_stride_w_option(op.Get(), &stride_w) !=
+          kLiteRtStatusOk ||
+      op.ctx()->get_depthwise_conv_2d_stride_h_option(op.Get(), &stride_h) !=
+          kLiteRtStatusOk ||
+      op.ctx()->get_depthwise_conv_2d_depth_multiplier_option(
+          op.Get(), &multiplier) != kLiteRtStatusOk ||
+      op.ctx()->get_depthwise_conv_2d_dilation_w_option(
+          op.Get(), &dilation_w) != kLiteRtStatusOk ||
+      op.ctx()->get_depthwise_conv_2d_dilation_h_option(
+          op.Get(), &dilation_h) != kLiteRtStatusOk ||
+      op.ctx()->get_depthwise_conv_2d_fused_activation_option(
+          op.Get(), &activation) != kLiteRtStatusOk) {
+    return false;
+  }
+  // padding 1 is VALID (tflite::Padding_VALID).
+  if (padding != 1 || stride_w != 1 || stride_h != 1 || multiplier != 1 ||
+      dilation_w != 1 || dilation_h != 1 ||
+      (activation != kActivationFunctionTypeNone &&
+       activation != kActivationFunctionTypeRelu)) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto in_type, op.Inputs()[0].RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto f_type, filter.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto out_type, op.Outputs()[0].RankedTensorType());
+  const auto in = in_type.Layout().Dimensions();
+  const auto f = f_type.Layout().Dimensions();
+  const auto out = out_type.Layout().Dimensions();
+  if (in.size() != 4 || f.size() != 4 || out.size() != 4 || in[0] != 1 ||
+      in[1] != 1 || f[0] != 1 || f[1] != 1 || f[2] < 1 || f[2] > 16 ||
+      f[3] != in[3] || out[0] != 1 || out[1] != 1 ||
+      out[2] != in[2] - f[2] + 1 || out[3] != in[3]) {
+    return false;
+  }
+  if (op.Inputs().size() == 3 && op.Inputs()[2].Get() != nullptr) {
+    const Tensor bias = op.Inputs()[2];
+    if (!bias.HasWeights() ||
+        bias.ElementType() != litert::ElementType::Float32) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// EMBEDDING_LOOKUP of INT32 ids in a constant FP32 table [rows, columns]
+// without quantization: the row gather plugin, the table read from the weight
+// store when there is one (LowerEmbeddingLookup).
+Expected<bool> IsEmbeddingLookupSupported(const Op& op) {
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor ids = op.Inputs()[0];
+  const Tensor table = op.Inputs()[1];
+  if (ids.HasWeights() || ids.ElementType() != litert::ElementType::Int32 ||
+      !table.HasWeights() ||
+      table.ElementType() != litert::ElementType::Float32 ||
+      table.QTypeId() != kLiteRtQuantizationNone) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool ids_ok, IsStaticTensorRtTensor(ids));
+  LITERT_ASSIGN_OR_RETURN(bool out_ok, IsStaticFloatTensor(op.Outputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
+  const auto dims = table_type.Layout().Dimensions();
+  return ids_ok && out_ok && dims.size() == 2 && dims[0] > 0 &&
+         dims[1] > 0 && dims[1] % 4 == 0;
+}
+
+// ONE_HOT(indices, depth, on 1, off 0) along a new last axis, a general one
+// (the router of an expert-by-expert MoE export gathers its scores with it).
+bool IsGeneralOneHotSupported(const Op& op) {
+  if (op.Inputs().size() != 4 || op.Outputs().size() != 1 ||
+      op.Inputs()[0].ElementType() != litert::ElementType::Int32 ||
+      op.Outputs()[0].ElementType() != litert::ElementType::Float32) {
+    return false;
+  }
+  auto depth = ReadInt32Constant(op.Inputs()[1]);
+  int32_t axis = 0;
+  auto indices = op.Inputs()[0].RankedTensorType();
+  return depth.HasValue() && depth->size() == 1 && (*depth)[0] > 0 &&
+         ReadFloatScalar(op.Inputs()[2]) == 1.0f &&
+         ReadFloatScalar(op.Inputs()[3]) == 0.0f &&
+         op.ctx()->get_one_hot_axis_option(op.Get(), &axis) ==
+             kLiteRtStatusOk &&
+         indices.HasValue() &&
+         (axis == -1 || axis == static_cast<int32_t>(indices->Layout().Rank()));
+}
+
 Expected<bool> IsSumSupported(const Op& op) {
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
@@ -3527,7 +3684,8 @@ Expected<bool> IsSumSupported(const Op& op) {
     }
   }
   bool keep_dims = false;
-  return LiteRtGetSumKeepDimsOption(op.Get(), &keep_dims) == kLiteRtStatusOk;
+  return op.ctx()->get_sum_keep_dims_option(op.Get(), &keep_dims) ==
+         kLiteRtStatusOk;
 }
 
 // MEAN over constant axes: the inlined qkv_norm_rope composite of Gemma 4
@@ -3561,7 +3719,8 @@ Expected<bool> IsMeanSupported(const Op& op) {
     }
   }
   bool keep_dims = false;
-  return LiteRtGetMeanKeepDimsOption(op.Get(), &keep_dims) == kLiteRtStatusOk;
+  return op.ctx()->get_mean_keep_dims_option(op.Get(), &keep_dims) ==
+         kLiteRtStatusOk;
 }
 
 // TOPK_V2 over the last axis with a constant k: the router of a
@@ -3619,7 +3778,7 @@ Expected<bool> IsReduceMaxSupported(const Op& op) {
     }
   }
   bool keep_dims = false;
-  return LiteRtGetReduceMaxKeepDimsOption(op.Get(), &keep_dims) ==
+  return op.ctx()->get_reduce_max_keep_dims_option(op.Get(), &keep_dims) ==
          kLiteRtStatusOk;
 }
 
@@ -3790,8 +3949,8 @@ Expected<bool> IsPackSupported(const Op& op) {
   }
   int32_t axis = 0;
   int32_t values_count = 0;
-  if (LiteRtGetPackAxisOption(op.Get(), &axis) != kLiteRtStatusOk ||
-      LiteRtGetPackValuesCountOption(op.Get(), &values_count) !=
+  if (op.ctx()->get_pack_axis_option(op.Get(), &axis) != kLiteRtStatusOk ||
+      op.ctx()->get_pack_values_count_option(op.Get(), &values_count) !=
           kLiteRtStatusOk ||
       values_count != static_cast<int32_t>(op.Inputs().size())) {
     return false;
@@ -3836,8 +3995,8 @@ Expected<bool> IsUnpackSupported(const Op& op) {
   }
   int32_t axis = 0;
   int32_t num = 0;
-  if (LiteRtGetUnpackAxisOption(op.Get(), &axis) != kLiteRtStatusOk ||
-      LiteRtGetUnpackNumOption(op.Get(), &num) != kLiteRtStatusOk ||
+  if (op.ctx()->get_unpack_axis_option(op.Get(), &axis) != kLiteRtStatusOk ||
+      op.ctx()->get_unpack_num_option(op.Get(), &num) != kLiteRtStatusOk ||
       num != static_cast<int32_t>(op.Outputs().size())) {
     return false;
   }
@@ -3895,8 +4054,8 @@ Expected<bool> IsGatherSupported(const Op& op) {
     return false;
   }
   int32_t axis = 0, batch_dims = 0;
-  if (LiteRtGetGatherAxisOption(op.Get(), &axis) != kLiteRtStatusOk ||
-      LiteRtGetGatherBatchDimsOption(op.Get(), &batch_dims) !=
+  if (op.ctx()->get_gather_axis_option(op.Get(), &axis) != kLiteRtStatusOk ||
+      op.ctx()->get_gather_batch_dims_option(op.Get(), &batch_dims) !=
           kLiteRtStatusOk ||
       batch_dims != 0) {
     return false;
@@ -3946,7 +4105,8 @@ Expected<bool> IsConv2dSupported(const Op& op) {
     return false;
   }
   uint32_t padding = litert::kPaddingSame;
-  if (LiteRtGetConv2dPaddingOption(op.Get(), &padding) != kLiteRtStatusOk ||
+  if (op.ctx()->get_conv_2d_padding_option(op.Get(), &padding) !=
+          kLiteRtStatusOk ||
       padding > litert::kPaddingValid) {
     return false;
   }
@@ -4162,11 +4322,11 @@ Expected<std::optional<TensorRtLlmHeadBuildData>> MatchTensorRtLlmHead(
   }
   uint32_t weights_format = litert::kFullyConnectedOptionsWeightsFormatDefault;
   bool keep_num_dims = false;
-  if (LiteRtGetFullyConnectedWeightsFormatOption(fc.Get(), &weights_format) !=
-          kLiteRtStatusOk ||
+  if (fc.ctx()->get_fully_connected_weights_format_option(
+          fc.Get(), &weights_format) != kLiteRtStatusOk ||
       weights_format != litert::kFullyConnectedOptionsWeightsFormatDefault ||
-      LiteRtGetFullyConnectedKeepNumDimsOption(fc.Get(), &keep_num_dims) !=
-          kLiteRtStatusOk ||
+      fc.ctx()->get_fully_connected_keep_num_dims_option(
+          fc.Get(), &keep_num_dims) != kLiteRtStatusOk ||
       !keep_num_dims) {
     return no_match();
   }
@@ -4470,6 +4630,7 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(AddUnjoinedQuantCacheUpdates());
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
+    LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
     memory_profiler_.Log("graph_lowered");
 
     LITERT_RETURN_IF_ERROR(AddWeightHolders());
@@ -5174,6 +5335,73 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // LITERT_NVIDIA_TENSORRT_DEBUG_TENSORS lists LiteRT tensors, each by its
+  // name or the end of it, separated by '|'. Each one the lowering mapped to
+  // an internal TensorRT tensor becomes an extra engine output
+  // "litert_debug_<entry>" ("_<match>" appended when an entry matches more
+  // than one), which the dispatch binds and writes out
+  // (LITERT_NVIDIA_DISPATCH_DEBUG_TENSORS_DIR). TensorRT-RTX takes
+  // markDebug but never calls a debug listener, hence outputs. For comparing
+  // a lowering with a reference: an output is not fused away, so such an
+  // engine is not the production one.
+  Expected<void> MarkDebugTensors(const Subgraph& subgraph) {
+    const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_DEBUG_TENSORS");
+    if (value == nullptr || value[0] == '\0') {
+      return {};
+    }
+    std::vector<std::string> entries;
+    const std::string list = value;
+    for (size_t start = 0; start <= list.size();) {
+      const size_t bar = std::min(list.find('|', start), list.size());
+      if (bar > start) {
+        entries.push_back(list.substr(start, bar - start));
+      }
+      start = bar + 1;
+    }
+    for (size_t e = 0; e < entries.size(); ++e) {
+      const std::string& entry = entries[e];
+      std::vector<std::pair<std::string, nvinfer1::ITensor*>> found;
+      for (const auto& op : subgraph.Ops()) {
+        for (const auto& output : op.Outputs()) {
+          const absl::string_view name = output.Name();
+          if (name.size() < entry.size() ||
+              name.substr(name.size() - entry.size()) != entry) {
+            continue;
+          }
+          auto it = tensor_map_.find(output.Get());
+          if (it == tensor_map_.end() || it->second == nullptr ||
+              it->second->isNetworkInput() || it->second->isNetworkOutput()) {
+            LITERT_LOG(LITERT_WARNING,
+                       "NVIDIA TensorRT-RTX debug tensor %zu (%s): tensor %u "
+                       "has no internal TensorRT tensor",
+                       e, entry.c_str(), output.TensorIndex());
+            continue;
+          }
+          found.emplace_back(std::string(name), it->second);
+        }
+      }
+      for (size_t k = 0; k < found.size(); ++k) {
+        std::string debug_name = "litert_debug_" + std::to_string(e);
+        if (found.size() > 1) {
+          debug_name += "_" + std::to_string(k);
+        }
+        nvinfer1::ITensor* tensor = found[k].second;
+        tensor->setName(KeepName(debug_name));
+        network_->markOutput(*tensor);
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX debug output %s: %s (type %d)",
+                   debug_name.c_str(), found[k].first.c_str(),
+                   static_cast<int>(tensor->getType()));
+      }
+      if (found.empty()) {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA TensorRT-RTX debug tensor %zu (%s) matched nothing",
+                   e, entry.c_str());
+      }
+    }
+    return {};
+  }
+
   Expected<void> MarkOutputs(
       const Subgraph& subgraph,
       const std::optional<TensorRtLlmHeadBuildData>& trtllm_head) {
@@ -5833,7 +6061,8 @@ class TensorRtGraphBuilder {
       }
       CompositeOptions options;
       float eps = 1e-6f;
-      if (options.InitFromOp(producer->Get()) == kLiteRtStatusOk &&
+      if (options.InitFromOp(producer->ctx(), producer->Get()) ==
+              kLiteRtStatusOk &&
           options.attributes_map.has_value() &&
           !options.attributes_map.value()["epsilon"].IsNull()) {
         eps = options.attributes_map.value()["epsilon"].AsFloat();
@@ -6261,7 +6490,7 @@ class TensorRtGraphBuilder {
     }
     bool approximate = false;
     if (!user || user->Code() != kLiteRtOpCodeTflGelu ||
-        LiteRtGetGeluApproximateOption(user->Get(), &approximate) !=
+        user->ctx()->get_gelu_approximate_option(user->Get(), &approximate) !=
             kLiteRtStatusOk) {
       return std::nullopt;
     }
@@ -7379,7 +7608,7 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     bool approximate = false;
     LITERT_RETURN_IF_ERROR(
-        LiteRtGetGeluApproximateOption(op.Get(), &approximate));
+        op.ctx()->get_gelu_approximate_option(op.Get(), &approximate));
     auto* layer = network_->addActivation(
         *input, approximate ? nvinfer1::ActivationType::kGELU_TANH
                             : nvinfer1::ActivationType::kGELU_ERF);
@@ -7509,7 +7738,7 @@ class TensorRtGraphBuilder {
                             op.Outputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
     int32_t axis = 0;
-    LITERT_RETURN_IF_ERROR(LiteRtGetPackAxisOption(op.Get(), &axis));
+    LITERT_RETURN_IF_ERROR(op.ctx()->get_pack_axis_option(op.Get(), &axis));
     const int output_rank = output_dims.nbDims;
     if (axis < 0) {
       axis += output_rank;
@@ -7646,7 +7875,7 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto input_type, op.Inputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto input_dims, ConvertDims(input_type));
     int32_t axis = 0;
-    LITERT_RETURN_IF_ERROR(LiteRtGetUnpackAxisOption(op.Get(), &axis));
+    LITERT_RETURN_IF_ERROR(op.ctx()->get_unpack_axis_option(op.Get(), &axis));
     const int input_rank = input_dims.nbDims;
     if (axis < 0) {
       axis += input_rank;
@@ -7804,7 +8033,7 @@ class TensorRtGraphBuilder {
       }
       bool adj_y = false;
       if (user.Code() == kLiteRtOpCodeTflBatchMatmul &&
-          LiteRtGetBatchMatmulAdjYOption(user.Get(), &adj_y) ==
+          user.ctx()->get_batch_matmul_adj_y_option(user.Get(), &adj_y) ==
               kLiteRtStatusOk &&
           adj_y) {
         continue;
@@ -8739,7 +8968,7 @@ class TensorRtGraphBuilder {
     int32_t axis = 0;
     if (!concat || concat->Code() != kLiteRtOpCodeTflConcatenation ||
         concat->Inputs().empty() || concat->Outputs().size() != 1 ||
-        LiteRtGetConcatenationAxisOption(concat->Get(), &axis) !=
+        concat->ctx()->get_concatenation_axis_option(concat->Get(), &axis) !=
             kLiteRtStatusOk ||
         (axis != 1 && axis != -3)) {
       return std::nullopt;
@@ -8876,8 +9105,8 @@ class TensorRtGraphBuilder {
       const auto softmax_op = SingleUser(select_op->Outputs()[0], 0);
       float beta = 1.0f;
       if (!softmax_op || softmax_op->Code() != kLiteRtOpCodeTflSoftmax ||
-          LiteRtGetSoftmaxBetaOption(softmax_op->Get(), &beta) !=
-              kLiteRtStatusOk ||
+          softmax_op->ctx()->get_softmax_beta_option(
+              softmax_op->Get(), &beta) != kLiteRtStatusOk ||
           beta != 1.0f) {
         continue;
       }
@@ -9020,9 +9249,9 @@ class TensorRtGraphBuilder {
     bool adj_y = false;
     return op.Code() == kLiteRtOpCodeTflBatchMatmul &&
            op.Inputs().size() == 2 && op.Outputs().size() == 1 &&
-           LiteRtGetBatchMatmulAdjXOption(op.Get(), &adj_x) ==
+           op.ctx()->get_batch_matmul_adj_x_option(op.Get(), &adj_x) ==
                kLiteRtStatusOk &&
-           LiteRtGetBatchMatmulAdjYOption(op.Get(), &adj_y) ==
+           op.ctx()->get_batch_matmul_adj_y_option(op.Get(), &adj_y) ==
                kLiteRtStatusOk &&
            !adj_x && adj_y;
   }
@@ -9121,8 +9350,8 @@ class TensorRtGraphBuilder {
       int32_t axis = 0;
       if (!concat_op || concat_op->Code() != kLiteRtOpCodeTflConcatenation ||
           concat_op->Inputs().size() != 2 ||
-          LiteRtGetConcatenationAxisOption(concat_op->Get(), &axis) !=
-              kLiteRtStatusOk ||
+          concat_op->ctx()->get_concatenation_axis_option(
+              concat_op->Get(), &axis) != kLiteRtStatusOk ||
           (axis != 3 && axis != -1) ||
           !TensorHasShape(concat_op->Outputs()[0],
                           {1, heads, rows, cache_len + new_len})) {
@@ -9155,8 +9384,8 @@ class TensorRtGraphBuilder {
       const auto softmax_op = SingleUser(select_op->Outputs()[0], 0);
       float beta = 1.0f;
       if (!softmax_op || softmax_op->Code() != kLiteRtOpCodeTflSoftmax ||
-          LiteRtGetSoftmaxBetaOption(softmax_op->Get(), &beta) !=
-              kLiteRtStatusOk ||
+          softmax_op->ctx()->get_softmax_beta_option(
+              softmax_op->Get(), &beta) != kLiteRtStatusOk ||
           beta != 1.0f) {
         continue;
       }
@@ -9181,10 +9410,10 @@ class TensorRtGraphBuilder {
           new_values_op->Code() != kLiteRtOpCodeTflBatchMatmul ||
           new_values_op->Inputs().size() != 2 ||
           new_values_op->Inputs()[1].Get() != v_new.Get() ||
-          LiteRtGetBatchMatmulAdjXOption(new_values_op->Get(), &adj_x) !=
-              kLiteRtStatusOk ||
-          LiteRtGetBatchMatmulAdjYOption(new_values_op->Get(), &adj_y) !=
-              kLiteRtStatusOk ||
+          new_values_op->ctx()->get_batch_matmul_adj_x_option(
+              new_values_op->Get(), &adj_x) != kLiteRtStatusOk ||
+          new_values_op->ctx()->get_batch_matmul_adj_y_option(
+              new_values_op->Get(), &adj_y) != kLiteRtStatusOk ||
           adj_x || adj_y) {
         continue;
       }
@@ -9370,7 +9599,7 @@ class TensorRtGraphBuilder {
     const auto softmax_op = SingleUser(select_op->Outputs()[0], 0);
     float beta = 1.0f;
     if (!softmax_op || softmax_op->Code() != kLiteRtOpCodeTflSoftmax ||
-        LiteRtGetSoftmaxBetaOption(softmax_op->Get(), &beta) !=
+        softmax_op->ctx()->get_softmax_beta_option(softmax_op->Get(), &beta) !=
             kLiteRtStatusOk ||
         beta != 1.0f) {
       return false;
@@ -10126,7 +10355,8 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT concatenation layer");
     }
     int32_t axis = 0;
-    LITERT_RETURN_IF_ERROR(LiteRtGetConcatenationAxisOption(op.Get(), &axis));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_concatenation_axis_option(op.Get(), &axis));
     const int rank = inputs[0]->getDimensions().nbDims;
     if (axis < 0) {
       axis += rank;
@@ -10136,6 +10366,189 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(
         auto* out, AddFusedActivation(layer->getOutput(0), activation));
     return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  Expected<nvinfer1::ITensor*> ReshapeToTensor(nvinfer1::ITensor* value,
+                                               const Tensor& like) {
+    LITERT_ASSIGN_OR_RETURN(auto type, like.RankedTensorType());
+    const auto dims = type.Layout().Dimensions();
+    const auto have = value->getDimensions();
+    bool same = have.nbDims == static_cast<int32_t>(dims.size());
+    for (size_t i = 0; same && i < dims.size(); ++i) {
+      same = have.d[i] == dims[i];
+    }
+    if (same) return value;
+    nvinfer1::Dims want{};
+    want.nbDims = static_cast<int32_t>(dims.size());
+    for (size_t i = 0; i < dims.size(); ++i) want.d[i] = dims[i];
+    return ReshapeTensor(value, want);
+  }
+
+  // EMBEDDING_LOOKUP (IsEmbeddingLookupSupported): the row gather plugin over
+  // the table in the weight store, or over an FP32 constant without a store.
+  Expected<void> LowerEmbeddingLookup(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* ids, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(ids, AddCastTensor(ids, nvinfer1::DataType::kINT32));
+    const Tensor table = op.Inputs()[1];
+    LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
+    const auto dims = table_type.Layout().Dimensions();
+    const int32_t rows = dims[0];
+    const int32_t columns = dims[1];
+    const auto bytes = table.Weights().Bytes();
+    const std::string suffix = "_" + std::to_string(table.TensorIndex());
+    nvinfer1::ITensor* table_input = nullptr;
+    std::optional<TensorRtWeightLocation> location;
+    int64_t offset = 0;
+    int64_t granule = 0;
+    if (weight_store_ != nullptr) {
+      const absl::Span<const uint8_t> members[] = {bytes};
+      auto added = weight_store_->Add(members);
+      if (added.HasValue()) {
+        location = *added;
+        offset = static_cast<int64_t>(added->offset);
+        granule = static_cast<int64_t>(weight_store_->granule());
+        LITERT_ASSIGN_OR_RETURN(table_input, ProvisionalWeightHolder());
+      } else if (added.Error().Status() != kLiteRtStatusErrorNotFound) {
+        return added.Error();
+      }
+    }
+    if (table_input == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(
+          table_input,
+          AddFloatConstant(
+              absl::MakeConstSpan(reinterpret_cast<const float*>(bytes.data()),
+                                  static_cast<size_t>(rows) * columns),
+              nvinfer1::Dims{1, {static_cast<int64_t>(rows) * columns}},
+              "embedding_table" + suffix));
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(
+        CreateRowGatherPlugin(rows, columns, offset, granule));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the row gather plugin" + suffix);
+    }
+    nvinfer1::ITensor* inputs[] = {ids, table_input};
+    auto* layer =
+        tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs, 2, *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the row gather plugin layer" + suffix);
+    }
+    if (location.has_value()) {
+      holder_readers_.push_back(
+          {layer, location->segment, /*scales_too=*/false, /*input=*/1});
+    }
+    layer->setName(KeepName(UniqueName("row_gather" + suffix)));
+    owned_plugins_.push_back(std::move(plugin));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX embedding lookup: table=%u [%d, %d] store=%d",
+               table.TensorIndex(), rows, columns, location.has_value() ? 1 : 0);
+    LITERT_ASSIGN_OR_RETURN(auto* out,
+                            ReshapeToTensor(layer->getOutput(0), op.Outputs()[0]));
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // CUMSUM along a constant axis, in FP32 whatever the activation type.
+  Expected<void> LowerCumsum(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    const nvinfer1::DataType type = input->getType();
+    LITERT_ASSIGN_OR_RETURN(input,
+                            AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+    LITERT_ASSIGN_OR_RETURN(auto axis_values,
+                            ReadInt32Constant(op.Inputs()[1]));
+    int32_t axis = axis_values[0];
+    const int32_t rank = input->getDimensions().nbDims;
+    if (axis < 0) axis += rank;
+    bool exclusive = false;
+    bool reverse = false;
+    op.ctx()->get_cumsum_exclusive_option(op.Get(), &exclusive);
+    op.ctx()->get_cumsum_reverse_option(op.Get(), &reverse);
+    const int32_t axis_value[] = {axis};
+    LITERT_ASSIGN_OR_RETURN(
+        auto* axis_tensor,
+        AddInt32Constant(axis_value, nvinfer1::Dims{0, {}}, "cumsum_axis"));
+    auto* layer = network_->addCumulative(*input, *axis_tensor,
+                                          nvinfer1::CumulativeOperation::kSUM,
+                                          exclusive, reverse);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT cumulative layer");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* out,
+                            AddCastTensor(layer->getOutput(0), type));
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // DEPTHWISE_CONV_2D of one row by a [1, 1, KW, C] filter
+  // (IsDepthwiseConv2dSupported): out[w] = sum_j x[w + j] * filter[j] + bias.
+  Expected<void> LowerDepthwiseConv2d(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto f_type, op.Inputs()[1].RankedTensorType());
+    const auto f = f_type.Layout().Dimensions();
+    const int32_t taps = f[2];
+    const int32_t channels = f[3];
+    const auto xd = x->getDimensions();
+    const int64_t width = xd.d[2] - taps + 1;
+    const auto filter_bytes = op.Inputs()[1].Weights().Bytes();
+    const float* filter = reinterpret_cast<const float*>(filter_bytes.data());
+    const std::string suffix =
+        "_" + std::to_string(op.Outputs()[0].TensorIndex());
+    nvinfer1::ITensor* acc = nullptr;
+    for (int32_t j = 0; j < taps; ++j) {
+      auto* slice =
+          network_->addSlice(*x, nvinfer1::Dims{4, {0, 0, j, 0}},
+                             nvinfer1::Dims{4, {1, 1, width, channels}},
+                             nvinfer1::Dims{4, {1, 1, 1, 1}});
+      if (slice == nullptr || slice->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add a depthwise convolution tap");
+      }
+      LITERT_ASSIGN_OR_RETURN(
+          auto* tap,
+          AddFloatConstant(absl::MakeConstSpan(filter + j * channels, channels),
+                           nvinfer1::Dims{4, {1, 1, 1, channels}},
+                           "dwconv_tap" + suffix + "_" + std::to_string(j)));
+      LITERT_ASSIGN_OR_RETURN(tap, AddCastTensor(tap, x->getType()));
+      auto* prod = network_->addElementWise(
+          *slice->getOutput(0), *tap, nvinfer1::ElementWiseOperation::kPROD);
+      if (prod == nullptr || prod->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add a depthwise convolution product");
+      }
+      if (acc == nullptr) {
+        acc = prod->getOutput(0);
+      } else {
+        auto* sum = network_->addElementWise(
+            *acc, *prod->getOutput(0), nvinfer1::ElementWiseOperation::kSUM);
+        if (sum == nullptr || sum->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add a depthwise convolution sum");
+        }
+        acc = sum->getOutput(0);
+      }
+    }
+    if (op.Inputs().size() == 3 && op.Inputs()[2].Get() != nullptr) {
+      const auto bias_bytes = op.Inputs()[2].Weights().Bytes();
+      LITERT_ASSIGN_OR_RETURN(
+          auto* bias,
+          AddFloatConstant(
+              absl::MakeConstSpan(
+                  reinterpret_cast<const float*>(bias_bytes.data()), channels),
+              nvinfer1::Dims{4, {1, 1, 1, channels}}, "dwconv_bias" + suffix));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, x->getType()));
+      auto* sum = network_->addElementWise(
+          *acc, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add a depthwise convolution bias");
+      }
+      acc = sum->getOutput(0);
+    }
+    uint32_t activation = 0;
+    op.ctx()->get_depthwise_conv_2d_fused_activation_option(op.Get(),
+                                                            &activation);
+    LITERT_ASSIGN_OR_RETURN(acc, AddFusedActivation(acc, activation));
+    return SetOutputTensor(op.Outputs()[0], acc);
   }
 
   // The one-hot of a OneHotTableLookup needs no layer of its own when its
@@ -10312,8 +10725,10 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
     bool adj_x = false;
     bool adj_y = false;
-    LITERT_RETURN_IF_ERROR(LiteRtGetBatchMatmulAdjXOption(op.Get(), &adj_x));
-    LITERT_RETURN_IF_ERROR(LiteRtGetBatchMatmulAdjYOption(op.Get(), &adj_y));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_batch_matmul_adj_x_option(op.Get(), &adj_x));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_batch_matmul_adj_y_option(op.Get(), &adj_y));
     if (adj_y && transposed_caches_.find(op.Inputs()[1].Get()) !=
                      transposed_caches_.end()) {
       adj_y = false;  // The value cache is already [B, H, S, D].
@@ -10679,7 +11094,8 @@ class TensorRtGraphBuilder {
       axes_mask |= 1U << axis;
     }
     bool keep_dims = false;
-    LITERT_RETURN_IF_ERROR(LiteRtGetSumKeepDimsOption(op.Get(), &keep_dims));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_sum_keep_dims_option(op.Get(), &keep_dims));
     auto* layer = network_->addReduce(*input, nvinfer1::ReduceOperation::kSUM,
                                       axes_mask, keep_dims);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
@@ -10708,7 +11124,8 @@ class TensorRtGraphBuilder {
       axes_mask |= 1U << axis;
     }
     bool keep_dims = false;
-    LITERT_RETURN_IF_ERROR(LiteRtGetMeanKeepDimsOption(op.Get(), &keep_dims));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_mean_keep_dims_option(op.Get(), &keep_dims));
     auto* layer = network_->addReduce(*input, nvinfer1::ReduceOperation::kAVG,
                                       axes_mask, keep_dims);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
@@ -10756,7 +11173,7 @@ class TensorRtGraphBuilder {
     }
     bool keep_dims = false;
     LITERT_RETURN_IF_ERROR(
-        LiteRtGetReduceMaxKeepDimsOption(op.Get(), &keep_dims));
+        op.ctx()->get_reduce_max_keep_dims_option(op.Get(), &keep_dims));
     auto* layer = network_->addReduce(*input, nvinfer1::ReduceOperation::kMAX,
                                       axes_mask, keep_dims);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
@@ -10838,7 +11255,7 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto* data, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto* indices, GetTensor(op.Inputs()[1]));
     int32_t axis = 0;
-    LITERT_RETURN_IF_ERROR(LiteRtGetGatherAxisOption(op.Get(), &axis));
+    LITERT_RETURN_IF_ERROR(op.ctx()->get_gather_axis_option(op.Get(), &axis));
     if (axis < 0) axis += data->getDimensions().nbDims;
     auto* layer = network_->addGather(*data, *indices, axis);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
@@ -10932,13 +11349,16 @@ class TensorRtGraphBuilder {
     int32_t dilation_w = 1;
     int32_t dilation_h = 1;
     uint32_t padding = litert::kPaddingSame;
-    LITERT_RETURN_IF_ERROR(LiteRtGetConv2dStrideWOption(op.Get(), &stride_w));
-    LITERT_RETURN_IF_ERROR(LiteRtGetConv2dStrideHOption(op.Get(), &stride_h));
     LITERT_RETURN_IF_ERROR(
-        LiteRtGetConv2dDilationWOption(op.Get(), &dilation_w));
+        op.ctx()->get_conv_2d_stride_w_option(op.Get(), &stride_w));
     LITERT_RETURN_IF_ERROR(
-        LiteRtGetConv2dDilationHOption(op.Get(), &dilation_h));
-    LITERT_RETURN_IF_ERROR(LiteRtGetConv2dPaddingOption(op.Get(), &padding));
+        op.ctx()->get_conv_2d_stride_h_option(op.Get(), &stride_h));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_conv_2d_dilation_w_option(op.Get(), &dilation_w));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_conv_2d_dilation_h_option(op.Get(), &dilation_h));
+    LITERT_RETURN_IF_ERROR(
+        op.ctx()->get_conv_2d_padding_option(op.Get(), &padding));
     nvinfer1::Dims stride_dims{};
     stride_dims.nbDims = 2;
     stride_dims.d[0] = stride_h;
@@ -11076,7 +11496,7 @@ class TensorRtGraphBuilder {
     }
     float eps_value = 1e-6f;
     CompositeOptions options;
-    if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+    if (options.InitFromOp(op.ctx(), op.Get()) == kLiteRtStatusOk &&
         options.attributes_map.has_value() &&
         !options.attributes_map.value()["epsilon"].IsNull()) {
       eps_value = options.attributes_map.value()["epsilon"].AsFloat();
@@ -12333,7 +12753,8 @@ class TensorRtGraphBuilder {
     routing.residual = expert_norm->Inputs()[0];
     routing.expert_norm = expert_norm->Inputs()[1];
     CompositeOptions options;
-    if (options.InitFromOp(expert_norm->Get()) == kLiteRtStatusOk &&
+    if (options.InitFromOp(expert_norm->ctx(), expert_norm->Get()) ==
+            kLiteRtStatusOk &&
         options.attributes_map.has_value() &&
         !options.attributes_map.value()["epsilon"].IsNull()) {
       routing.eps = options.attributes_map.value()["epsilon"].AsFloat();
@@ -12352,7 +12773,7 @@ class TensorRtGraphBuilder {
       float beta = 1.0f;
       return candidate.Code() == kLiteRtOpCodeTflSoftmax &&
              !candidate.Inputs().empty() &&
-             LiteRtGetSoftmaxBetaOption(candidate.Get(), &beta) ==
+             candidate.ctx()->get_softmax_beta_option(candidate.Get(), &beta) ==
                  kLiteRtStatusOk &&
              beta == 1.0f;
     };
@@ -12585,7 +13006,7 @@ class TensorRtGraphBuilder {
         return std::nullopt;
       }
       bool approximate = false;
-      if (LiteRtGetGeluApproximateOption(gelu->Get(), &approximate) !=
+      if (gelu->ctx()->get_gelu_approximate_option(gelu->Get(), &approximate) !=
           kLiteRtStatusOk) {
         return std::nullopt;
       }
@@ -12868,7 +13289,7 @@ class TensorRtGraphBuilder {
                 dim * sizeof(float));
     float eps = 1e-6f;
     CompositeOptions options;
-    if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+    if (options.InitFromOp(op.ctx(), op.Get()) == kLiteRtStatusOk &&
         options.attributes_map.has_value() &&
         !options.attributes_map.value()["epsilon"].IsNull()) {
       eps = options.attributes_map.value()["epsilon"].AsFloat();
@@ -15397,7 +15818,7 @@ class TensorRtGraphBuilder {
     }
     QuantNorm result{widen->Inputs()[0], weights, 1e-6f};
     CompositeOptions options;
-    if (options.InitFromOp(norm->Get()) == kLiteRtStatusOk &&
+    if (options.InitFromOp(norm->ctx(), norm->Get()) == kLiteRtStatusOk &&
         options.attributes_map.has_value() &&
         !options.attributes_map.value()["epsilon"].IsNull()) {
       result.eps = options.attributes_map.value()["epsilon"].AsFloat();
@@ -15993,7 +16414,7 @@ class TensorRtGraphBuilder {
         QuantProducer(regroup->Inputs()[0], kLiteRtOpCodeTflConcatenation);
     int32_t axis = 0;
     if (!concat || concat->Inputs().size() != 2 ||
-        LiteRtGetConcatenationAxisOption(concat->Get(), &axis) !=
+        concat->ctx()->get_concatenation_axis_option(concat->Get(), &axis) !=
             kLiteRtStatusOk ||
         (axis != 2 && axis != -2)) {
       return std::nullopt;
@@ -17171,7 +17592,14 @@ class TensorRtGraphBuilder {
       case kLiteRtOpCodeTflFullyConnected:
         return LowerFullyConnected(op);
       case kLiteRtOpCodeTflSelectV2:
+      case kLiteRtOpCodeTflSelect:
         return LowerSelectV2(op);
+      case kLiteRtOpCodeTflCumsum:
+        return LowerCumsum(op);
+      case kLiteRtOpCodeTflEmbeddingLookup:
+        return LowerEmbeddingLookup(op);
+      case kLiteRtOpCodeTflDepthwiseConv2d:
+        return LowerDepthwiseConv2d(op);
       case kLiteRtOpCodeTflSum:
         return LowerSum(op);
       case kLiteRtOpCodeTflMean:
@@ -17435,14 +17863,27 @@ bool IsTensorRtOpSupported(const Op& op) {
       result = IsBatchMatmulSupported(op);
       break;
     case kLiteRtOpCodeTflOneHot:
-      // Only as the selector of a table lookup, whose rows are gathered.
-      result = OneHotTableLookup(op).has_value();
+      // The selector of a table lookup, whose rows are gathered, or a
+      // general one-hot of 1 and 0 along a new last axis.
+      result = OneHotTableLookup(op).has_value() || IsGeneralOneHotSupported(op);
       break;
     case kLiteRtOpCodeTflFullyConnected:
       result = IsFullyConnectedSupported(op);
       break;
     case kLiteRtOpCodeTflSelectV2:
       result = IsSelectV2Supported(op);
+      break;
+    case kLiteRtOpCodeTflSelect:
+      result = IsSelectSupported(op);
+      break;
+    case kLiteRtOpCodeTflEmbeddingLookup:
+      result = IsEmbeddingLookupSupported(op);
+      break;
+    case kLiteRtOpCodeTflCumsum:
+      result = IsCumsumSupported(op);
+      break;
+    case kLiteRtOpCodeTflDepthwiseConv2d:
+      result = IsDepthwiseConv2dSupported(op);
       break;
     case kLiteRtOpCodeTflSum:
       result = IsSumSupported(op);

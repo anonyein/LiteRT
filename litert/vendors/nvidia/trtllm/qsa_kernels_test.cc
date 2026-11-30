@@ -495,6 +495,115 @@ TEST(QsaIndexerTest, TwoStageSelectionKeepsTiesAcrossChunks) {
   }
 }
 
+// A step of `rows` rows (1 or 2) over `values.size()` complete blocks whose
+// scores are, for every row, in the order of `values` (queries of ones
+// against constant pool rows; multiples of 1/4096 below 1 sum exactly, so
+// equal values tie exactly).
+IndexerCase ScoredBlocks(const std::vector<float>& values, int topk,
+                         int rows) {
+  ref::IndexerShape shape;
+  shape.rows = rows;
+  shape.index_heads = 1;
+  shape.index_dim = 16;
+  shape.rotary_dim = 8;
+  shape.max_blocks = static_cast<int>(values.size()) + 1;
+  shape.block_topk = topk;
+  shape.mask_len = 4 * shape.max_blocks;
+  IndexerCase c =
+      MakeIndexerCase(shape, 4 * static_cast<int>(values.size()), 21);
+  std::fill(c.q.begin(), c.q.end(), 1.0f);
+  for (size_t b = 0; b < values.size(); ++b) {
+    std::fill(c.pool.begin() + b * 16, c.pool.begin() + (b + 1) * 16,
+              values[b]);
+  }
+  return c;
+}
+
+// The best `topk` of `values` (ties to the lower index), ascending, padded.
+std::vector<int32_t> BestBlocks(const std::vector<float>& values, int topk) {
+  std::vector<int32_t> order(values.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int32_t>(i);
+  std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+    return values[a] > values[b];
+  });
+  order.resize(std::min<size_t>(order.size(), topk));
+  std::sort(order.begin(), order.end());
+  order.resize(topk, -1);
+  return order;
+}
+
+// A step of one row selects from groups of blocks (group t of 1,024 holds
+// the blocks t, t + 1024, ...), and rows of 8,193 to 32,768 blocks of a
+// longer step from threads that hold the same blocks: both bound the k-th
+// largest score from below by the largest scores of the groups, then find it
+// among the scores above the bound. Score layouts for each of their paths.
+TEST(QsaIndexerTest, RowSelectionPaths) {
+  for (int rows : {1, 2}) {
+    for (int blocks : {8000, 32767}) {
+      const int topk = 512;
+      const auto value = [](int m) { return static_cast<float>(m) / 4096.0f; };
+      const auto expect = [&](const IndexerCase& c,
+                              const std::vector<int32_t>& want,
+                              const std::string& what) {
+        const IndexerRun run = RunIndexer(c);
+        for (int r = 0; r < rows; ++r) {
+          const std::vector<int32_t> got(run.topk.begin() + r * topk,
+                                         run.topk.begin() + (r + 1) * topk);
+          EXPECT_EQ(got, want) << what << ", " << blocks << " blocks, row "
+                               << r << " of " << rows;
+        }
+      };
+      const auto check = [&](const std::vector<float>& values,
+                             const std::string& what) {
+        expect(ScoredBlocks(values, topk, rows), BestBlocks(values, topk),
+               what);
+      };
+      // The bound is the threshold: a few scores above it, the rest tied.
+      std::vector<float> values(blocks, value(100));
+      for (int i = 0; i < 100; ++i) {
+        values[(i * 7919 + 13) % blocks] = value(200 + i);
+      }
+      check(values, "few above a tie");
+      // Ties at the threshold among the scores above the bound: 100
+      // distinct, then 600 equal ones for 412 places.
+      for (int i = 0; i < 600; ++i) values[(i * 37 + 5) % blocks] = value(150);
+      for (int i = 0; i < 100; ++i) {
+        values[(i * 7919 + 13) % blocks] = value(200 + i);
+      }
+      check(values, "ties above the bound");
+      // Distinct scores everywhere.
+      for (int b = 0; b < blocks; ++b) {
+        values[b] = static_cast<float>((b * 40503u) % 65536u) / 65536.0f;
+      }
+      check(values, "distinct");
+      // Fewer candidates than places: most blocks have a hidden key.
+      {
+        IndexerCase c = ScoredBlocks(values, topk, rows);
+        std::vector<int32_t> want;
+        for (int b = 0; b < blocks; ++b) {
+          if (b % 97 == 0) {
+            want.push_back(b);
+          } else {
+            for (int r = 0; r < rows; ++r) c.mask.Set(r, 4 * b + 1, false);
+          }
+        }
+        want.resize(topk, -1);
+        expect(c, want, "hidden");
+      }
+      // A loose bound: the high scores sit in few groups, whole groups of
+      // them, more than a thread holds or gathers.
+      std::fill(values.begin(), values.end(), value(100));
+      int high = 0;
+      for (int b = 0; b < blocks; ++b) {
+        if (b % 1024 < (blocks > 8192 ? 94 : 300) && high < 3000) {
+          values[b] = value(200 + (++high * 7) % 3001);
+        }
+      }
+      check(values, "many above a loose bound");
+    }
+  }
+}
+
 TEST(QsaIndexerTest, AllTiedScoresTakeTheLowestBlocks) {
   ref::IndexerShape shape;
   shape.rows = 2;
@@ -564,17 +673,23 @@ TEST(QsaIndexerTest, NegativeStartPositionIsZero) {
 
 // The 27B's indexer: 8 heads of 128 dims, 64 rotary dims, 512 blocks of a
 // budget of 2,048 tokens; decode, a verify of 4 rows and a 64-row chunk at
-// 32k, decode at the 128k context, and beyond it (160k: the selection that
-// does not hold a row's scores in registers).
+// 32k, decode and a verify at the 128k context (decode also with an FP16
+// pool and a float mask, on a step that completes a block), and beyond it
+// (160k: the selection that does not hold a row's scores in registers; one
+// row there scores as a step of several).
 TEST(QsaIndexerTest, ModelShapesMatchTheReference) {
   struct Case {
     int max_blocks;
     int rows;
     int start_pos;
+    bool fp16_state_and_float_mask;
   };
   for (const Case& shape_case :
-       {Case{8192, 1, 30001}, Case{8192, 4, 29998}, Case{8192, 64, 4096},
-        Case{32768, 1, 131000}, Case{40000, 2, 159990}}) {
+       {Case{8192, 1, 30001, false}, Case{8192, 4, 29998, false},
+        Case{8192, 64, 4096, false}, Case{32768, 1, 131000, false},
+        Case{32768, 4, 130997, false},
+        Case{32768, 1, 131067, true}, Case{2048, 1, 8001, true},
+        Case{40000, 2, 159990, false}, Case{40000, 1, 159990, false}}) {
     ref::IndexerShape shape;
     shape.rows = shape_case.rows;
     shape.index_heads = 8;
@@ -584,8 +699,10 @@ TEST(QsaIndexerTest, ModelShapesMatchTheReference) {
     shape.block_topk = 512;
     shape.mask_len = 4 * shape_case.max_blocks;
     shape.scale = 1.0f / std::sqrt(128.0f);
+    shape.fp16_state = shape_case.fp16_state_and_float_mask;
     IndexerCase c = MakeIndexerCase(shape, shape_case.start_pos, 11);
     c.q_type = kLiteRtNvidiaQsaBFloat16;
+    c.bool_mask = !shape_case.fp16_state_and_float_mask;
     CheckIndexer(c, "model shape " + std::to_string(shape_case.max_blocks) +
                         " x " + std::to_string(shape_case.rows));
   }
@@ -891,7 +1008,9 @@ std::vector<float> RunAttention(const AttentionCase& c,
   const size_t out_count = static_cast<size_t>(s.rows) * s.q_heads * s.head_dim;
   const size_t width = c.q_type == kLiteRtNvidiaQsaFloat32 ? 4 : 2;
   Device out_d = Allocate(out_count * width);
-  Device work_d = Allocate(LiteRtNvidiaQsaAttentionWorkspaceBytes(&params));
+  // No workspace when the launch needs none (as TensorRT passes it).
+  const size_t work_bytes = LiteRtNvidiaQsaAttentionWorkspaceBytes(&params);
+  Device work_d = work_bytes != 0 ? Allocate(work_bytes) : nullptr;
   EXPECT_EQ(LiteRtNvidiaLaunchQsaAttention(
                 &params, q_d.get(), k_d.get(), v_d.get(),
                 static_cast<const int32_t*>(topk_d.get()), mask_d.get(), rows,
@@ -1055,6 +1174,57 @@ TEST(QsaAttentionTest, RandomCasesMatchTheReference) {
   }
 }
 
+// One row over FP16 caches (a decode step) takes its selection in chunks
+// and finds the partly seen blocks itself. Selections in ascending order, as
+// the indexer writes them (the others are checked entry against entry), of
+// fewer and more blocks than a pass over a chunk holds; a mask that leaves
+// many blocks partly seen (several passes folded together); a cache past a
+// multiple of 4; more query heads per KV head than a CTA takes.
+TEST(QsaAttentionTest, OneRowChunksPassesAndPartlySeenBlocks) {
+  int seed = 300;
+  for (int dim : {64, 128, 256}) {
+    for (int topk : {1, 14, 15, 64, 512, 1000}) {
+      for (int holes : {0, 5}) {
+        ++seed;
+        ref::AttentionShape shape;
+        shape.rows = 1;
+        shape.kv_heads = std::vector<int>{1, 2, 4}[seed % 3];
+        shape.q_heads = shape.kv_heads * std::vector<int>{1, 6, 12}[seed % 3];
+        shape.head_dim = dim;
+        shape.cache_len = std::vector<int>{4096, 4099, 8192}[seed % 3];
+        shape.block_topk = topk;
+        shape.scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        AttentionCase c = MakeAttentionCase(shape, seed);
+        c.q_type = (seed % 3 == 0)   ? kLiteRtNvidiaQsaFloat32
+                   : (seed % 3 == 1) ? kLiteRtNvidiaQsaFloat16
+                                     : kLiteRtNvidiaQsaBFloat16;
+        c.cache_type = kLiteRtNvidiaQsaFloat16;
+        c.bool_mask = seed % 4 < 2;
+        const int pos0 = shape.cache_len - 1 - seed % 7;
+        c.mask.Causal(pos0, 1, seed % 5 == 0 ? 2001 : 0);
+        // A hidden key in every `holes`-th block: partly seen blocks all
+        // over the row, selected or not.
+        if (holes != 0) {
+          for (int b = 3; 4 * b + 2 < pos0; b += holes) {
+            c.mask.Set(0, 4 * b + 2, false);
+          }
+        }
+        SelectRandomBlocks(c, pos0, seed);
+        const auto end = std::find(c.topk.begin(), c.topk.end(), -1);
+        std::sort(c.topk.begin(), end);
+        if (seed % 4 == 3 && topk >= 14) {
+          // Out of order after all, with a repeated entry in another chunk.
+          std::swap(c.topk[1], c.topk[topk - 2]);
+          c.topk[topk - 1] = c.topk[0];
+        }
+        CheckAttention(c, "dim " + std::to_string(dim) + " topk " +
+                              std::to_string(topk) + " holes " +
+                              std::to_string(holes));
+      }
+    }
+  }
+}
+
 // The 27B's attention: 24 query heads on 4 KV heads of 256, FP16 caches,
 // 512 selected blocks; decode, verify of 4 and 8 rows at 32k, decode at
 // 128k.
@@ -1083,6 +1253,61 @@ TEST(QsaAttentionTest, ModelShapesMatchTheReference) {
     SelectRandomBlocks(c, pos0, 78);
     CheckAttention(c, "model " + std::to_string(shape_case.cache_len) + " x " +
                           std::to_string(shape_case.rows));
+  }
+}
+
+// Several rows over FP16 caches (verify, prefill chunks) run in tiles of
+// rows on tensor cores, in one pass over the union of their blocks: one
+// tile and several with a short last one, 1 to 12 query heads per KV head,
+// rows that select different blocks, caches of more than one slice of the
+// rows' bitmaps (16,384 keys) and past a multiple of 4 and of 16, masks that
+// leave blocks partly seen all over each row (other blocks for each row),
+// and not-a-number in the keys and values no row sees.
+TEST(QsaAttentionTest, SeveralRowsTilesSlicesAndPartlySeenBlocks) {
+  int seed = 500;
+  for (int dim : {64, 128, 256}) {
+    for (int rows : {2, 9, 23, 40}) {
+      for (int holes : {0, 3}) {
+        ++seed;
+        ref::AttentionShape shape;
+        shape.rows = rows;
+        shape.kv_heads = std::vector<int>{1, 2, 4}[seed % 3];
+        shape.q_heads = shape.kv_heads * std::vector<int>{1, 6, 12}[seed % 3];
+        shape.head_dim = dim;
+        shape.cache_len = std::vector<int>{20480, 20483, 17000}[seed % 3];
+        shape.block_topk = std::vector<int>{8, 64, 300}[seed % 3];
+        shape.scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        AttentionCase c = MakeAttentionCase(shape, seed);
+        c.q_type = (seed % 3 == 0)   ? kLiteRtNvidiaQsaFloat32
+                   : (seed % 3 == 1) ? kLiteRtNvidiaQsaFloat16
+                                     : kLiteRtNvidiaQsaBFloat16;
+        c.cache_type = kLiteRtNvidiaQsaFloat16;
+        c.bool_mask = seed % 4 < 2;
+        const int pos0 = shape.cache_len - rows - seed % 7;
+        c.mask.Causal(pos0, rows, seed % 5 == 0 ? 3001 : 0);
+        if (holes != 0) {
+          for (int r = 0; r < rows; ++r) {
+            for (int b = 3 + r; 4 * b + 2 < pos0 + r; b += 97 * holes) {
+              c.mask.Set(r, 4 * b + 2, false);
+            }
+          }
+        }
+        for (int kv = 0; kv < shape.kv_heads; ++kv) {
+          for (int t = pos0 + rows; t < shape.cache_len; ++t) {
+            for (int d = 0; d < dim; ++d) {
+              const size_t at =
+                  (static_cast<size_t>(kv) * shape.cache_len + t) * dim + d;
+              c.k[at] = NAN;
+              c.v[at] = NAN;
+            }
+          }
+        }
+        SelectRandomBlocks(c, pos0, seed);
+        CheckAttention(c, "dim " + std::to_string(dim) + " rows " +
+                              std::to_string(rows) + " holes " +
+                              std::to_string(holes));
+      }
+    }
   }
 }
 

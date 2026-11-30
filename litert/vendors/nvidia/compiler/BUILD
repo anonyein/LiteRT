@@ -261,6 +261,32 @@ cc_library(
 )
 
 cc_library(
+    name = "lut_linear_plugin",
+    srcs = ["lut_linear_plugin.cc"],
+    hdrs = ["lut_linear_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
+    name = "lut_moe_plugin",
+    srcs = ["lut_moe_plugin.cc"],
+    hdrs = ["lut_moe_plugin.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia/trtllm:lut_kernels",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+cc_library(
     name = "moe_plugin",
     srcs = ["moe_plugin.cc"],
     hdrs = ["moe_plugin.h"],
@@ -482,6 +508,7 @@ cc_library(
         ":gated_delta_plugin",
         ":hyper_connection_plugin",
         ":int8_cache_write_plugin",
+        ":lut_linear_plugin",
         ":moe_plugin",
         ":ple_tail_plugin",
         ":qkv_norm_rope_plugin",
@@ -494,14 +521,15 @@ cc_library(
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
-        "//litert/c:litert_op_options",
+        "//litert/c/internal:litert_compiler_context_header",
         "//litert/c/internal:litert_logging",
         "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc:litert_ranked_tensor_type",
-        "//litert/cc/internal:litert_op_options",
+        "//litert/cc/internal:litert_tfl_types",
         "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:memory_profile",
@@ -679,6 +707,14 @@ cc_test(
     env = {
         "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "1",
     },
+    # The test declares the plugin's entry point as an import on Windows
+    # (LITERT_CAPI_EXPORT outside the library), and an import alone does not
+    # make the linker load the plugin's object from its static library:
+    # naming the symbol does, and the import then resolves to it.
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
     tags = [
         "exclusive",
         "manual",
@@ -743,10 +779,17 @@ litert_dynamic_lib(
         ":tensorrt_graph_builder",
         ":weight_holder_calibration",
         ":weight_store_builder",
-        "//litert/c:litert_builder",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings:string_view",
+        # Needed at dlopen time (flatbuffers::ClassicLocale).
+        "@flatbuffers",  # keep
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "//litert/c:litert_builder_header",
         "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
-        "//litert/c:litert_op_options",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_compiler_context",
         "//litert/cc:litert_element_type",
@@ -754,9 +797,7 @@ litert_dynamic_lib(
         "//litert/cc:litert_macros",
         "//litert/cc/internal:litert_c_types_printing",
         "//litert/compiler/cc:litert_model",
-        "//litert/compiler/plugin:algo",
         "//litert/core:filesystem",
-        "//litert/core/model",
         "//litert/vendors/c:litert_compiler_plugin",
         "//litert/vendors/c:litert_compiler_plugin_api",
         "//litert/vendors/nvidia:bytecode",
@@ -765,11 +806,6 @@ litert_dynamic_lib(
         "//litert/vendors/nvidia:memory_profile",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_lowering",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/strings:string_view",
-        "@local_cuda//:cuda_headers",
-        "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_stub",
     ],
