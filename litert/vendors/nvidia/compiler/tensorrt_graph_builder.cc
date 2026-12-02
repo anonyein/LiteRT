@@ -60,9 +60,11 @@
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
 #include "litert/vendors/nvidia/compiler/qsa_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
@@ -76,6 +78,7 @@
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
+#include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_net.h"
 #include "litert/vendors/nvidia/trtllm/general_attention.h"
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
@@ -779,6 +782,20 @@ Expected<bool> IsUnaryActivationSupported(const Op& op) {
                           IsStaticFloatTensor(op.Inputs()[0]));
   LITERT_ASSIGN_OR_RETURN(bool output_supported,
                           IsStaticFloatTensor(op.Outputs()[0]));
+  return input_supported && output_supported;
+}
+
+// SIGN of a float tensor, or of an INT32 one: the integer divisions of a
+// position preamble round down by the sign of their dividend
+// (qsa_position_preamble.h, LowerInt32Sign).
+Expected<bool> IsSignSupported(const Op& op) {
+  if (!IsInt32Sign(op)) {
+    return IsUnaryActivationSupported(op);
+  }
+  LITERT_ASSIGN_OR_RETURN(bool input_supported,
+                          IsStaticRankedTensor(op.Inputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(bool output_supported,
+                          IsStaticRankedTensor(op.Outputs()[0]));
   return input_supported && output_supported;
 }
 
@@ -1971,7 +1988,8 @@ std::optional<GeneralFusedSdpa> ParseGeneralFusedSdpa(const Op& op) {
 // [model_dim, experts, 1, hidden / 32], per_expert_scale [1, 1, 1, experts];
 // a flexbuffer map of num_experts, num_active_experts, model_dim, hidden_dim,
 // activation (gelu | gelu_tanh | silu | swish), weight_type (int4) and
-// renormalized_top_weights.
+// renormalized_top_weights. The scales of a piece may also be one per wider
+// block of its input, a multiple of 32 (MoeScaleRepeat).
 struct MoeCustomOp {
   int32_t experts = 0;
   int32_t top_k = 0;
@@ -2078,9 +2096,12 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(const Op& op) {
         scale_type == litert::ElementType::Float32
             ? 0
             : (scale_type == litert::ElementType::Float16 ? 1 : -1);
+    // A scale per block of the piece's input columns that the plugin's
+    // loader takes: 32 of them, or a multiple.
+    const uint64_t columns = i == 7 ? moe.hidden_dim : moe.model_dim;
     if (type_code < 0 || (i > 3 && type_code != moe.scale_type) ||
-        scales.Weights().Bytes().size() !=
-            values / 32 * (type_code == 0 ? 4 : 2)) {
+        MoeScaleRepeat(scales.Weights().Bytes().size(), type_code == 0 ? 4 : 2,
+                       values / columns, columns) == 0) {
       return std::nullopt;
     }
     moe.scale_type = type_code;
@@ -2187,7 +2208,9 @@ std::optional<GatedDeltaUpdateOp> ParseGatedDeltaUpdate(const Op& op) {
 // odml.short_conv_step(x [1, n, C], state [1, C, L - 1], weight [C, 1, L][,
 // valid length int32]) -> (y [1, n, C], state'): the causal depthwise
 // convolution of a Gated DeltaNet layer, attributes conv_L_cache (L),
-// use_silu and is_gated (unsupported), see trtllm/gated_delta.h.
+// use_silu and is_gated (unsupported), see trtllm/gated_delta.h. The exporter
+// now lays state and weight out channels-last, [1, L - 1, C] and [1, L, C]
+// (params.channels_last): the weight's shape tells which.
 struct ShortConvStepOp {
   LiteRtNvidiaShortConvParams params{};
   bool has_valid_len = false;
@@ -2204,12 +2227,10 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     return std::nullopt;
   }
   const auto& map = options.attributes_map.value();
-  if (map["conv_L_cache"].IsNull() ||
-      (!map["is_gated"].IsNull() && map["is_gated"].AsBool())) {
+  if (map["conv_L_cache"].IsNull()) {
     return std::nullopt;
   }
   const int32_t taps = map["conv_L_cache"].AsInt32();
-  const bool silu = map["use_silu"].IsNull() || map["use_silu"].AsBool();
   auto x_type = op.Inputs()[0].RankedTensorType();
   if (!x_type || x_type->Layout().Rank() != 3 ||
       !IsFloatLike(op.Inputs()[0].ElementType()) ||
@@ -2219,18 +2240,58 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
   const auto x = x_type->Layout().Dimensions();
   const int32_t tokens = x[1];
   const int32_t channels = x[2];
-  if (x[0] != 1 || taps < 2 ||
-      !TensorHasShape(op.Inputs()[1], {1, channels, taps - 1}) ||
-      !IsInPlaceFp32State(op.Inputs()[1], op.Outputs()[1]) ||
-      !TensorHasShape(op.Inputs()[2], {channels, 1, taps}) ||
-      !IsUnquantizedFloat32(op.Inputs()[2]) || !op.Inputs()[2].HasWeights() ||
-      op.Inputs()[2].Weights().Bytes().size() !=
-          static_cast<size_t>(channels) * taps * sizeof(float) ||
-      !TensorHasShape(op.Outputs()[0], {1, tokens, channels})) {
+  if (x[0] != 1 || taps < 2) {
     return std::nullopt;
   }
+  const bool channels_last =
+      TensorHasShape(op.Inputs()[2], {1, taps, channels});
+  // A channels-last convolution that is not taken runs on the CPU, between
+  // layers that keep their states on the device: the log says what keeps it
+  // there, once per op and scan.
+  const auto refuse = [&](const char* why) -> std::optional<ShortConvStepOp> {
+    if (channels_last) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: the short convolution over the state "
+                 "at tensor %u stays on the CPU: %s",
+                 op.Inputs()[1].TensorIndex(), why);
+    }
+    return std::nullopt;
+  };
+  // What an absent attribute says: a channels-last export follows the
+  // exporter, which writes is_gated only when false and use_silu only when
+  // true; the channels-first ones had the SiLU and no gate.
+  const bool gated =
+      map["is_gated"].IsNull() ? channels_last : map["is_gated"].AsBool();
+  const bool silu =
+      map["use_silu"].IsNull() ? !channels_last : map["use_silu"].AsBool();
+  if (gated) {
+    return refuse("it is gated");
+  }
+  if (channels_last && !map["channels_last"].IsNull() &&
+      !map["channels_last"].AsBool()) {
+    return refuse("its attribute says channels-first");
+  }
+  if (channels_last
+          ? !TensorHasShape(op.Inputs()[1], {1, taps - 1, channels})
+          : (!TensorHasShape(op.Inputs()[1], {1, channels, taps - 1}) ||
+             !TensorHasShape(op.Inputs()[2], {channels, 1, taps}))) {
+    return refuse("its state is not [1, taps - 1, channels]");
+  }
+  if (!IsInPlaceFp32State(op.Inputs()[1], op.Outputs()[1])) {
+    return refuse(
+        "its state is not an FP32 graph input that it alone reads "
+        "and updates");
+  }
+  if (!IsUnquantizedFloat32(op.Inputs()[2]) || !op.Inputs()[2].HasWeights() ||
+      op.Inputs()[2].Weights().Bytes().size() !=
+          static_cast<size_t>(channels) * taps * sizeof(float)) {
+    return refuse("its weight is not an FP32 constant");
+  }
+  if (!TensorHasShape(op.Outputs()[0], {1, tokens, channels})) {
+    return refuse("its output is not shaped like its input");
+  }
   ShortConvStepOp result;
-  result.params = {channels, tokens, taps, silu ? 1 : 0};
+  result.params = {channels, tokens, taps, silu ? 1 : 0, channels_last ? 1 : 0};
   if (op.Inputs().size() == 4) {
     auto type = op.Inputs()[3].RankedTensorType();
     int64_t count = 1;
@@ -2240,11 +2301,13 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     if (!type || count != 1 ||
         op.Inputs()[3].ElementType() != litert::ElementType::Int32 ||
         op.Inputs()[3].HasWeights()) {
-      return std::nullopt;
+      return refuse("its valid length is not one runtime INT32");
     }
     result.has_valid_len = true;
   }
-  if (!LiteRtNvidiaShortConvSupports(&result.params)) return std::nullopt;
+  if (!LiteRtNvidiaShortConvSupports(&result.params)) {
+    return refuse("the kernel does not take its taps or rows");
+  }
   return result;
 }
 
@@ -2258,6 +2321,137 @@ int64_t StaticElementCount(const Tensor& tensor) {
     count *= d;
   }
   return count;
+}
+
+// odml.gated_delta_block(conv_out [1, n, 2 * Hk * Dk + Hv * Dv], zba [1, n,
+// Hv * (Dv + 2)], a_log [Hv], dt_bias [Hv], norm_weight [Dv], state [1, Hv,
+// Dk, Dv][, mask [1, n]]) -> (out [1, n, Hv * Dv], state'): a Gated DeltaNet
+// layer from its short convolution to its output projection, attributes eps,
+// norm_eps and output_gate_type (sigmoid; silu when absent), see
+// trtllm/gated_delta_block.h. Its decomposition holds the gated_delta_update
+// custom op between elementwise ops.
+struct GatedDeltaBlockOp {
+  LiteRtNvidiaGatedDeltaBlockParams params{};
+  // Whether the plugin reads the mask. A constant mask of ones (a decode
+  // graph's) changes nothing and is dropped.
+  bool has_mask = false;
+};
+
+bool IsGatedDeltaBlockOp(const Op& op) {
+  return op.Code() == kLiteRtOpCodeShloComposite &&
+         CompositeOpName(op) == "odml.gated_delta_block";
+}
+
+std::optional<GatedDeltaBlockOp> ParseGatedDeltaBlock(const Op& op) {
+  if ((op.Inputs().size() != 6 && op.Inputs().size() != 7) ||
+      op.Outputs().size() != 2) {
+    return std::nullopt;
+  }
+  const auto& in = op.Inputs();
+  // A block that is not taken is inlined, and what the CPU then runs of it
+  // reads a state its neighbours keep on the device: the log says what keeps
+  // it there, once per op and scan.
+  const auto refuse = [&](const char* why) -> std::optional<GatedDeltaBlockOp> {
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA TensorRT-RTX: the gated delta block over the state at "
+               "tensor %u stays on the CPU: %s",
+               in[5].TensorIndex(), why);
+    return std::nullopt;
+  };
+  CompositeOptions options;
+  if (options.InitFromOp(op.ctx(), op.Get()) != kLiteRtStatusOk ||
+      !options.attributes_map.has_value()) {
+    return refuse("it has no attributes");
+  }
+  const auto& map = options.attributes_map.value();
+  if (map["eps"].IsNull() || map["norm_eps"].IsNull()) {
+    return refuse("it has no eps or norm_eps");
+  }
+  GatedDeltaBlockOp result;
+  auto& p = result.params;
+  p.eps = map["eps"].AsFloat();
+  p.norm_eps = map["norm_eps"].AsFloat();
+  if (!map["output_gate_type"].IsNull()) {
+    // "swish" is silu by its other name.
+    const std::string gate = map["output_gate_type"].AsString().str();
+    if (gate != "silu" && gate != "swish" && gate != "sigmoid") {
+      return refuse("its output gate is neither silu nor sigmoid");
+    }
+    p.sigmoid_gate = gate == "sigmoid" ? 1 : 0;
+  }
+  const auto conv_type = in[0].RankedTensorType();
+  const auto zba_type = in[1].RankedTensorType();
+  const auto state_type = in[5].RankedTensorType();
+  if (!conv_type || !zba_type || !state_type ||
+      conv_type->Layout().Rank() != 3 || zba_type->Layout().Rank() != 3 ||
+      state_type->Layout().Rank() != 4 || !IsFloatLike(in[0].ElementType()) ||
+      !IsFloatLike(in[1].ElementType()) || in[0].HasWeights() ||
+      in[1].HasWeights()) {
+    return refuse("conv_out and zba are not runtime float rows");
+  }
+  const auto conv = conv_type->Layout().Dimensions();
+  const auto zba = zba_type->Layout().Dimensions();
+  const auto state = state_type->Layout().Dimensions();
+  if (conv[0] != 1 || zba[0] != 1 || zba[1] != conv[1] || state[0] != 1 ||
+      conv[1] < 1 || state[1] < 1 || state[2] < 1 || state[3] < 1) {
+    return refuse("its rows or its state are not of one batch");
+  }
+  // The heads follow from the state and the widths of conv_out and zba.
+  const int64_t values = static_cast<int64_t>(state[1]) * state[3];
+  const int64_t keys = (conv[2] - values) / 2;
+  if (keys < 1 || 2 * keys + values != conv[2] || keys % state[2] != 0 ||
+      zba[2] != values + 2 * state[1]) {
+    return refuse("conv_out and zba do not hold the heads of its state");
+  }
+  p.tokens = conv[1];
+  p.key_heads = static_cast<int32_t>(keys / state[2]);
+  p.value_heads = state[1];
+  p.key_dim = state[2];
+  p.value_dim = state[3];
+  if (!IsInPlaceFp32State(in[5], op.Outputs()[1])) {
+    return refuse(
+        "its state is not an FP32 graph input that it alone reads "
+        "and updates");
+  }
+  const auto constant = [](const Tensor& tensor, int64_t count) {
+    return tensor.HasWeights() && IsUnquantizedFloat32(tensor) &&
+           tensor.Weights().Bytes().size() == count * sizeof(float);
+  };
+  if (!constant(in[2], p.value_heads) || !constant(in[3], p.value_heads) ||
+      !constant(in[4], p.value_dim)) {
+    return refuse("a_log, dt_bias or norm_weight is not an FP32 constant");
+  }
+  if (!IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !TensorHasShape(op.Outputs()[0],
+                      {1, p.tokens, static_cast<int32_t>(values)})) {
+    return refuse("its output is not a row of values per input row");
+  }
+  if (in.size() == 7) {
+    const Tensor& mask = in[6];
+    if (!IsFloatLike(mask.ElementType()) ||
+        StaticElementCount(mask) != p.tokens) {
+      return refuse("its mask is not a float per row");
+    }
+    result.has_mask = true;
+    if (mask.HasWeights()) {
+      const auto bytes = mask.Weights().Bytes();
+      if (!IsUnquantizedFloat32(mask) ||
+          bytes.size() != p.tokens * sizeof(float)) {
+        return refuse("its constant mask is not FP32");
+      }
+      bool ones = true;
+      for (int32_t t = 0; t < p.tokens; ++t) {
+        float value;
+        std::memcpy(&value, bytes.data() + t * sizeof(float), sizeof(float));
+        ones = ones && value == 1.0f;
+      }
+      result.has_mask = !ones;
+    }
+  }
+  if (!LiteRtNvidiaGatedDeltaBlockSupports(&p)) {
+    return refuse("the kernel does not take its heads");
+  }
+  return result;
 }
 
 bool IsUnquantizedFloat32Or16(const Tensor& tensor) {
@@ -2392,10 +2586,32 @@ std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
 // [1, S, block_topk] int32, mask [1, 1, S, L]) -> [1, S, Hq, D]:
 // trtllm/qsa_sparse_attention.h. Attributes compress_ratio (4), block_topk,
 // scale (1), k_ts_idx (2) and v_ts_idx (3). The caches are the results of an
-// in-place odml.cache_update or inputs of the graph.
+// in-place odml.cache_update or inputs of the graph; or INT8 caches of
+// symmetric per-tensor quantization, read as the model stores them
+// (IsGeneralCacheSource), where the model quantizes its caches.
 struct SparseSdpaOp {
   LiteRtNvidiaQsaAttentionParams params{};
+  bool int8_caches = false;
 };
+
+// Why the sparse attention plugin cannot read an INT8 cache as it is stored,
+// or null if it can.
+const char* Int8SparseCacheObstacle(const Tensor& cache) {
+  if (cache.ElementType() != litert::ElementType::Int8) {
+    return "is not INT8 like the key cache";
+  }
+  if (cache.QTypeId() != kLiteRtQuantizationPerTensor) {
+    return "is not quantized per tensor";
+  }
+  const auto q = cache.PerTensorQuantization();
+  if (!std::isfinite(q.scale) || q.scale <= 0.0f) {
+    return "has no positive finite scale";
+  }
+  if (q.zero_point != 0) {
+    return "has a zero point other than 0";
+  }
+  return nullptr;
+}
 
 std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   if (op.Inputs().size() != 5 || op.Outputs().size() != 1) {
@@ -2403,6 +2619,20 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   }
   SparseSdpaOp result;
   auto& p = result.params;
+  const auto& in = op.Inputs();
+  result.int8_caches = in[1].ElementType() == litert::ElementType::Int8;
+  // Over INT8 caches a composite this form does not take stays on the CPU:
+  // the log says what keeps it there, once per op and scan.
+  const auto refuse =
+      [&](const std::string& why) -> std::optional<SparseSdpaOp> {
+    if (result.int8_caches) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: the sparse attention over the INT8 "
+                 "caches at tensor %u stays on the CPU: %s",
+                 in[1].TensorIndex(), why.c_str());
+    }
+    return std::nullopt;
+  };
   p.scale = 1.0f;
   int32_t block_topk = 512;
   CompositeOptions options;
@@ -2412,31 +2642,59 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
     if (!QsaCompressRatioIsFour(map) ||
         (!map["k_ts_idx"].IsNull() && map["k_ts_idx"].AsInt32() != 2) ||
         (!map["v_ts_idx"].IsNull() && map["v_ts_idx"].AsInt32() != 3)) {
-      return std::nullopt;
+      return refuse(
+          "its compress_ratio is not 4, or the time axes of its "
+          "caches are not 2 and 3");
     }
     if (!map["block_topk"].IsNull()) block_topk = map["block_topk"].AsInt32();
     if (!map["scale"].IsNull()) p.scale = map["scale"].AsFloat();
   }
-  const auto& in = op.Inputs();
   const auto qd = StaticRank4Dims(in[0]);
   const auto kd = StaticRank4Dims(in[1]);
   if (!qd || !kd || !IsFloatLike(in[0].ElementType()) ||
       in[0].QTypeId() != kLiteRtQuantizationNone || in[0].HasWeights()) {
-    return std::nullopt;
+    return refuse(
+        "its query is not a runtime float tensor of static rank 4, "
+        "or its key cache is not of static rank 4");
   }
   const int32_t heads = (*qd)[1], rows = (*qd)[2], dim = (*qd)[3];
   const int32_t kv_heads = (*kd)[1], len = (*kd)[2];
-  if ((*qd)[0] != 1 || (*kd)[0] != 1 || (*kd)[3] != dim ||
-      !IsFp16StoredCacheType(in[1].ElementType()) ||
-      in[1].QTypeId() != kLiteRtQuantizationNone ||
-      in[2].ElementType() != in[1].ElementType() ||
-      !TensorHasShape(in[2], {1, kv_heads, dim, len}) ||
-      in[3].ElementType() != litert::ElementType::Int32 ||
-      !TensorHasShape(in[3], {1, rows, block_topk}) ||
-      !IsQsaMask(in[4], rows, len) ||
-      !IsFloatLike(op.Outputs()[0].ElementType()) ||
-      !TensorHasShape(op.Outputs()[0], {1, rows, heads, dim})) {
+  if (result.int8_caches) {
+    // A scale each and no zero point, and the raw tensors of the
+    // FP16-activation mode.
+    if (!Fp16ActivationsEnabled()) {
+      return refuse("INT8 caches need FP16 activations");
+    }
+    for (int i : {1, 2}) {
+      if (const char* obstacle = Int8SparseCacheObstacle(in[i])) {
+        return refuse(
+            std::string(i == 1 ? "its key cache " : "its value cache ") +
+            obstacle);
+      }
+    }
+  } else if (!IsFp16StoredCacheType(in[1].ElementType()) ||
+             in[1].QTypeId() != kLiteRtQuantizationNone) {
     return std::nullopt;
+  }
+  if ((*qd)[0] != 1 || (*kd)[0] != 1 || (*kd)[3] != dim) {
+    return refuse(
+        "its query is not [1, Hq, S, D], or its key cache not "
+        "[1, H, L, D]");
+  }
+  if (in[2].ElementType() != in[1].ElementType() ||
+      !TensorHasShape(in[2], {1, kv_heads, dim, len})) {
+    return refuse("its value cache is not [1, H, D, L]");
+  }
+  if (in[3].ElementType() != litert::ElementType::Int32 ||
+      !TensorHasShape(in[3], {1, rows, block_topk})) {
+    return refuse("its block indices are not INT32 [1, S, block_topk]");
+  }
+  if (!IsQsaMask(in[4], rows, len)) {
+    return refuse("its mask is not a bool or float [1, 1, S, L]");
+  }
+  if (!IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !TensorHasShape(op.Outputs()[0], {1, rows, heads, dim})) {
+    return refuse("its result is not a float [1, S, Hq, D]");
   }
   p.rows = rows;
   p.q_heads = heads;
@@ -2446,14 +2704,33 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   p.block_topk = block_topk;
   p.q_type = kLiteRtNvidiaQsaFloat32;
   p.cache_type = kLiteRtNvidiaQsaFloat16;
+  if (result.int8_caches) {
+    // As the model stores them: the values as columns.
+    p.cache_type = kLiteRtNvidiaQsaCacheInt8;
+    p.value_columns = 1;
+    p.k_scale = in[1].PerTensorQuantization().scale;
+    p.v_scale = in[2].PerTensorQuantization().scale;
+  }
   p.mask_type = in[4].ElementType() == litert::ElementType::Bool
                     ? kLiteRtNvidiaQsaMaskBool
                     : kLiteRtNvidiaQsaMaskFloat;
-  if (!LiteRtNvidiaQsaAttentionSupports(&p)) return std::nullopt;
+  if (!LiteRtNvidiaQsaAttentionSupports(&p)) {
+    return refuse(
+        "the kernels do not take its shape "
+        "(trtllm/qsa_sparse_attention.h)");
+  }
   // The caches are what an in-place cache update wrote, or inputs of the
   // graph.
   for (int i : {1, 2}) {
     if (in[i].IsSubgraphInput()) continue;
+    if (result.int8_caches) {
+      if (!IsGeneralCacheSource(in[i])) {
+        return refuse(
+            "a cache is neither an input of the graph nor the "
+            "result of an odml.cache_update into INT8 caches");
+      }
+      continue;
+    }
     const auto producer = in[i].GetDefiningOp();
     if (!producer || producer->Code() != kLiteRtOpCodeShloComposite ||
         CompositeOpName(*producer) != "odml.cache_update" ||
@@ -3006,6 +3283,9 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   }
   if (name == "odml.short_conv_step") {
     return ParseShortConvStep(op).has_value();
+  }
+  if (name == "odml.gated_delta_block") {
+    return ParseGatedDeltaBlock(op).has_value();
   }
   if (name == "odml.swiglu") {
     return ParseSwiglu(op).has_value();
@@ -4499,7 +4779,9 @@ class TensorRtGraphBuilder {
                  "activations");
     }
     for (const auto& op : subgraph.Ops()) {
-      graph_has_gated_delta_net_ |= IsGatedDeltaUpdateOp(op);
+      // The layers' recurrence, or the composite that holds it.
+      graph_has_gated_delta_net_ |=
+          IsGatedDeltaUpdateOp(op) || IsGatedDeltaBlockOp(op);
     }
     if (Int8BlockwiseGemmRequested(graph_has_gated_delta_net_)) {
       LITERT_LOG(LITERT_INFO,
@@ -5473,12 +5755,53 @@ class TensorRtGraphBuilder {
       std::string name = TensorName("output", output, i);
       if (transposed_caches_.count(output.Get()) != 0) {
         name += kTransposedValueCacheSuffix;
+      } else if (const int state = InPlaceStateInputOf(subgraph, output, out);
+                 state >= 0) {
+        name = InPlaceStateOutputName(name, state);
       }
       out->setName(KeepName(name));
       network_->markOutput(*out);
       output_names_.push_back(name);
     }
     return {};
+  }
+
+  // A state that a plugin updates in place: the plugin reads the subgraph
+  // input `state` as the network input itself (`read`) and writes the updated
+  // state `updated` as its output `written`, over the state when the runtime
+  // binds both to one buffer. Noted only where that holds whatever TensorRT
+  // schedules around the plugin: no other op reads the input. MarkOutputs
+  // names such an output for dispatch (cache_layout.h, kInPlaceStateSuffix),
+  // which then leaves it in the input's buffer instead of giving it a buffer
+  // of its own.
+  void NoteInPlaceState(const Tensor& state, const nvinfer1::ITensor* read,
+                        const Tensor& updated, nvinfer1::ITensor* written) {
+    const auto raw = raw_input_map_.find(state.Get());
+    if (!state.IsSubgraphInput() || state.Uses().size() != 1 ||
+        raw == raw_input_map_.end() || raw->second == nullptr ||
+        raw->second != read || written == nullptr) {
+      return;
+    }
+    in_place_states_[updated.Get()] = {state.Get(), written};
+  }
+
+  // The index among the subgraph's inputs of the state that `output`, which
+  // leaves the network as the tensor `out`, is a plugin's in-place update of
+  // (NoteInPlaceState). -1 without one, or when the network's output is a
+  // conversion of what the plugin wrote.
+  int InPlaceStateInputOf(const Subgraph& subgraph, const Tensor& output,
+                          const nvinfer1::ITensor* out) {
+    const auto state = in_place_states_.find(output.Get());
+    if (state == in_place_states_.end() || state->second.written != out) {
+      return -1;
+    }
+    const auto inputs = subgraph.Inputs();
+    for (int i = 0; i < inputs.size(); ++i) {
+      if (inputs[i].Get() == state->second.input) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   Expected<nvinfer1::Weights> MakeWeights(const Tensor& tensor) {
@@ -7550,7 +7873,46 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
+  // SIGN of an INT32 tensor (IsSignSupported) as min(max(x, -1), 1):
+  // TensorRT's unary layers take floats, its elementwise ones integers too.
+  Expected<void> LowerInt32Sign(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    if (input->getType() != nvinfer1::DataType::kINT32) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "The operand of an INT32 SIGN is not INT32 in the network");
+    }
+    nvinfer1::Dims ones{};
+    ones.nbDims = input->getDimensions().nbDims;
+    for (int i = 0; i < ones.nbDims; ++i) {
+      ones.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* lowest,
+        AddInt32Constant(absl::MakeConstSpan(&kInt32SignLowest, 1), ones,
+                         "int32_sign_lowest"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* highest,
+        AddInt32Constant(absl::MakeConstSpan(&kInt32SignHighest, 1), ones,
+                         "int32_sign_highest"));
+    auto* floor = network_->addElementWise(
+        *input, *lowest, nvinfer1::ElementWiseOperation::kMAX);
+    if (floor == nullptr || floor->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the lower bound of an INT32 SIGN");
+    }
+    auto* held = network_->addElementWise(*floor->getOutput(0), *highest,
+                                          nvinfer1::ElementWiseOperation::kMIN);
+    if (held == nullptr || held->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the upper bound of an INT32 SIGN");
+    }
+    return SetOutputTensor(op.Outputs()[0], held->getOutput(0));
+  }
+
   Expected<void> LowerUnary(const Op& op) {
+    if (IsInt32Sign(op)) {
+      return LowerInt32Sign(op);
+    }
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     // Rotary angles reach whole radians at long positions; take them in FP32.
     // The result is in [-1, 1] and SetOutputTensor narrows it as usual.
@@ -11644,6 +12006,9 @@ class TensorRtGraphBuilder {
       owned_plugins_.push_back(std::move(plugin));
       LITERT_RETURN_IF_ERROR(
           SetQuantizedScatterOutput(op.Outputs()[i], layer->getOutput(0)));
+      // A cache that only this write reads is written where it is.
+      NoteInPlaceState(op.Inputs()[3 + i], writes[i].cache, op.Outputs()[i],
+                       layer->getOutput(0));
     }
     return true;
   }
@@ -13210,8 +13575,11 @@ class TensorRtGraphBuilder {
   }
 
   // A plugin's (activation, FP32 state') outputs: the state leaves the
-  // network in FP32 through raw_output_map_, unrounded.
-  Expected<void> SetStatefulPluginOutputs(const Op& op,
+  // network in FP32 through raw_output_map_, unrounded. The plugin read the
+  // state `state` as `state_input` and updates it in place
+  // (NoteInPlaceState).
+  Expected<void> SetStatefulPluginOutputs(const Op& op, const Tensor& state,
+                                          const nvinfer1::ITensor* state_input,
                                           nvinfer1::IPluginV3Layer* layer,
                                           const std::string& name) {
     for (int o = 0; o < 2; ++o) {
@@ -13219,6 +13587,7 @@ class TensorRtGraphBuilder {
           KeepName(UniqueName(name + "_" + std::to_string(o))));
     }
     raw_output_map_[op.Outputs()[1].Get()] = layer->getOutput(1);
+    NoteInPlaceState(state, state_input, op.Outputs()[1], layer->getOutput(1));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(op.Outputs()[0], layer->getOutput(0)));
     return SetOutputTensor(op.Outputs()[1], layer->getOutput(1));
@@ -13465,10 +13834,12 @@ class TensorRtGraphBuilder {
       return std::nullopt;
     }
     const auto a_fc = ProjectionOf(*chain, hv);
-    // The convolution and its input, the qkv projection.
+    // The convolution and its input, the qkv projection. The fused kernel
+    // reads the state and the taps channels-first.
     if (!conv || conv->Outputs()[0].Uses().size() != 3) return std::nullopt;
     const auto conv_parsed = ParseShortConvStep(*conv);
-    if (!conv_parsed || conv_parsed->params.channels != channels ||
+    if (!conv_parsed || conv_parsed->params.channels_last != 0 ||
+        conv_parsed->params.channels != channels ||
         conv_parsed->params.tokens != p.tokens) {
       return std::nullopt;
     }
@@ -13754,6 +14125,10 @@ class TensorRtGraphBuilder {
                             ReshapeTensor(layer->getOutput(0), out_dims));
     raw_output_map_[block.conv_state_out->Get()] = layer->getOutput(1);
     raw_output_map_[block.state_out->Get()] = layer->getOutput(2);
+    NoteInPlaceState(*block.conv_state, conv_state, *block.conv_state_out,
+                     layer->getOutput(1));
+    NoteInPlaceState(*block.state, state, *block.state_out,
+                     layer->getOutput(2));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(*block.conv_state_out, layer->getOutput(1)));
     LITERT_RETURN_IF_ERROR(
@@ -14566,12 +14941,15 @@ class TensorRtGraphBuilder {
   //   result = x + (gv + y)
   // with reshapes between the shapes. Every intermediate result has its
   // readers within the layer. Its ops join `members`; `anchor` is the last
-  // add.
+  // add. The kernel reads the convolution's state and taps channels-first: a
+  // channels-last convolution keeps the op-by-op lowering.
   std::optional<PleTailBlock> MatchPleTail(const Op& conv,
                                            std::vector<LiteRtOp>& members,
                                            LiteRtOp& anchor) {
     const auto parsed = ParseShortConvStep(conv);
-    if (!parsed || parsed->has_valid_len) return std::nullopt;
+    if (!parsed || parsed->has_valid_len || parsed->params.channels_last != 0) {
+      return std::nullopt;
+    }
     PleTailBlock block;
     members.push_back(conv.Get());
     // y + gv, then + x.
@@ -14823,6 +15201,8 @@ class TensorRtGraphBuilder {
     }
     owned_plugins_.push_back(std::move(plugin));
     raw_output_map_[block.state_out->Get()] = layer->getOutput(1);
+    NoteInPlaceState(*block.state, state, *block.state_out,
+                     layer->getOutput(1));
     LITERT_RETURN_IF_ERROR(
         SetOutputTensor(*block.state_out, layer->getOutput(1)));
     LITERT_ASSIGN_OR_RETURN(auto out_type, block.output->RankedTensorType());
@@ -14877,7 +15257,7 @@ class TensorRtGraphBuilder {
         "cuda_gated_delta_" + std::to_string(op.Inputs()[5].TensorIndex());
     layer->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
-    return SetStatefulPluginOutputs(op, layer, name);
+    return SetStatefulPluginOutputs(op, op.Inputs()[5], state, layer, name);
   }
 
   // odml.swiglu(x) = act(x[.., :N]) * x[.., N:] where its fully connected
@@ -14929,7 +15309,8 @@ class TensorRtGraphBuilder {
   }
 
   // odml.short_conv_step as the LiteRtNvidiaShortConv plugin
-  // (trtllm/gated_delta.h).
+  // (trtllm/gated_delta.h), which takes the state and the weight in the
+  // composite's layout.
   Expected<void> LowerCompositeShortConvStep(const Op& op) {
     const auto parsed = ParseShortConvStep(op);
     if (!parsed.has_value()) {
@@ -14937,6 +15318,7 @@ class TensorRtGraphBuilder {
                    "Unsupported short_conv_step composite");
     }
     const auto& p = parsed->params;
+    const bool channels_last = p.channels_last != 0;
     LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kFLOAT));
     LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(op.Inputs()[1]));
@@ -14945,9 +15327,9 @@ class TensorRtGraphBuilder {
     std::memcpy(values.data(), bytes.data(), values.size() * sizeof(float));
     nvinfer1::Dims dims{};
     dims.nbDims = 3;
-    dims.d[0] = p.channels;
-    dims.d[1] = 1;
-    dims.d[2] = p.taps;
+    dims.d[0] = channels_last ? 1 : p.channels;
+    dims.d[1] = channels_last ? p.taps : 1;
+    dims.d[2] = channels_last ? p.channels : p.taps;
     LITERT_ASSIGN_OR_RETURN(
         auto* weight,
         AddFloatConstant(
@@ -14964,7 +15346,7 @@ class TensorRtGraphBuilder {
       inputs.push_back(valid_len);
     }
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateShortConvPlugin(
-        p.channels, p.taps, p.silu != 0, parsed->has_valid_len));
+        p.channels, p.taps, p.silu != 0, parsed->has_valid_len, channels_last));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the short_conv_step plugin");
@@ -14980,7 +15362,98 @@ class TensorRtGraphBuilder {
         "cuda_short_conv_" + std::to_string(op.Inputs()[1].TensorIndex());
     layer->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
-    return SetStatefulPluginOutputs(op, layer, name);
+    if (channels_last) {
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX short convolution: %d rows, %d channels, "
+                 "%d taps, channels-last state%s%s",
+                 p.tokens, p.channels, p.taps, p.silu != 0 ? ", SiLU" : "",
+                 parsed->has_valid_len ? ", valid length" : "");
+    }
+    return SetStatefulPluginOutputs(op, op.Inputs()[1], state, layer, name);
+  }
+
+  // odml.gated_delta_block as the LiteRtNvidiaGatedDeltaBlock plugin
+  // (trtllm/gated_delta_block.h): conv_out, zba and the mask in FP32, the
+  // state read from and written to the runtime's FP32 buffer.
+  Expected<void> LowerCompositeGatedDeltaBlock(const Op& op) {
+    const auto parsed = ParseGatedDeltaBlock(op);
+    if (!parsed.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported gated_delta_block composite");
+    }
+    const auto& p = parsed->params;
+    const auto& in = op.Inputs();
+    std::vector<nvinfer1::ITensor*> inputs;
+    for (int i : {0, 1}) {
+      LITERT_ASSIGN_OR_RETURN(auto* tensor, GetTensor(in[i]));
+      LITERT_ASSIGN_OR_RETURN(
+          tensor, AddCastTensor(tensor, nvinfer1::DataType::kFLOAT));
+      inputs.push_back(tensor);
+    }
+    // a_log and dt_bias per value head, then norm_weight.
+    std::vector<float> values;
+    for (int i : {2, 3, 4}) {
+      const auto bytes = in[i].Weights().Bytes();
+      const size_t count = values.size();
+      values.resize(count + bytes.size() / sizeof(float));
+      std::memcpy(values.data() + count, bytes.data(), bytes.size());
+    }
+    const std::string suffix = std::to_string(in[5].TensorIndex());
+    nvinfer1::Dims dims{};
+    dims.nbDims = 1;
+    dims.d[0] = static_cast<int64_t>(values.size());
+    LITERT_ASSIGN_OR_RETURN(
+        auto* constants,
+        AddFloatConstant(values, dims,
+                         "cuda_gated_delta_block_constants_" + suffix,
+                         nvinfer1::DataType::kFLOAT));
+    inputs.push_back(constants);
+    LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(in[5]));
+    inputs.push_back(state);
+    if (parsed->has_mask) {
+      nvinfer1::ITensor* mask = nullptr;
+      if (in[6].HasWeights()) {
+        const auto bytes = in[6].Weights().Bytes();
+        std::vector<float> rows(p.tokens);
+        std::memcpy(rows.data(), bytes.data(), rows.size() * sizeof(float));
+        nvinfer1::Dims mask_dims{};
+        mask_dims.nbDims = 2;
+        mask_dims.d[0] = 1;
+        mask_dims.d[1] = p.tokens;
+        LITERT_ASSIGN_OR_RETURN(
+            mask, AddFloatConstant(rows, mask_dims,
+                                   "cuda_gated_delta_block_mask_" + suffix,
+                                   nvinfer1::DataType::kFLOAT));
+      } else {
+        LITERT_ASSIGN_OR_RETURN(mask, GetTensor(in[6]));
+        LITERT_ASSIGN_OR_RETURN(
+            mask, AddCastTensor(mask, nvinfer1::DataType::kFLOAT));
+      }
+      inputs.push_back(mask);
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(
+        CreateGatedDeltaBlockPlugin(p, parsed->has_mask));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the gated_delta_block plugin");
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network_, inputs.data(), static_cast<int32_t>(inputs.size()), *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr ||
+        layer->getOutput(1) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the gated_delta_block plugin layer");
+    }
+    const std::string name = "cuda_gated_delta_block_" + suffix;
+    layer->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX gated delta block: %d rows, %d value "
+               "heads of %d on %d key heads of %d, %s gate%s",
+               p.tokens, p.value_heads, p.value_dim, p.key_heads, p.key_dim,
+               p.sigmoid_gate != 0 ? "sigmoid" : "silu",
+               parsed->has_mask ? ", masked" : "");
+    return SetStatefulPluginOutputs(op, in[5], state, layer, name);
   }
 
   // The moe custom op as the CUDA mixture-of-experts plugin. The experts'
@@ -17317,9 +17790,12 @@ class TensorRtGraphBuilder {
                "NVIDIA TensorRT-RTX QSA indexer: %d rows, %d heads of %d, %d "
                "blocks, top %d",
                p.rows, p.index_heads, p.index_dim, p.max_blocks, p.block_topk);
-    // The states leave the network in the model's type, unrounded.
+    // The states leave the network in the model's type, unrounded, and the
+    // plugin updates them in place.
     for (int o = 1; o < 3; ++o) {
       raw_output_map_[op.Outputs()[o].Get()] = layer->getOutput(o);
+      NoteInPlaceState(in[1 + o], states[o - 1], op.Outputs()[o],
+                       layer->getOutput(o));
     }
     for (int o = 0; o < 3; ++o) {
       LITERT_RETURN_IF_ERROR(
@@ -17331,7 +17807,8 @@ class TensorRtGraphBuilder {
   // odml.sparse_sdpa_transposed as the QSA attention plugin
   // (ParseSparseSdpaTransposed), over the caches as this network holds them:
   // the in-place updates' results (FP16, the value cache as rows when only
-  // attention reads it) or the graph's cache inputs.
+  // attention reads it) or the graph's cache inputs; INT8 caches raw, as
+  // the graph's inputs or as their updates wrote them.
   Expected<void> LowerCompositeSparseSdpa(const Op& op) {
     const auto parsed = ParseSparseSdpaTransposed(op);
     if (!parsed.has_value()) {
@@ -17344,7 +17821,14 @@ class TensorRtGraphBuilder {
     nvinfer1::ITensor* caches[2] = {nullptr, nullptr};
     for (int i = 0; i < 2; ++i) {
       const Tensor cache = in[1 + i];
-      if (cache.IsSubgraphInput()) {
+      if (parsed->int8_caches) {
+        caches[i] = RawInt8Cache(cache.Get());
+        if (caches[i] == nullptr) {
+          return Error(kLiteRtStatusErrorUnsupported,
+                       "An INT8 cache of the QSA attention is not in the "
+                       "network as INT8");
+        }
+      } else if (cache.IsSubgraphInput()) {
         const auto raw = raw_input_map_.find(cache.Get());
         if (raw == raw_input_map_.end() || raw->second == nullptr) {
           return Error(kLiteRtStatusErrorUnsupported,
@@ -17355,18 +17839,21 @@ class TensorRtGraphBuilder {
         LITERT_ASSIGN_OR_RETURN(caches[i], GetTensor(cache));
       }
     }
-    if (caches[0]->getType() != nvinfer1::DataType::kHALF &&
+    if (!parsed->int8_caches &&
+        caches[0]->getType() != nvinfer1::DataType::kHALF &&
         caches[0]->getType() != nvinfer1::DataType::kFLOAT) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "QSA attention caches must be FP16 or FP32");
     }
-    if (caches[1]->getType() != caches[0]->getType()) {
+    if (!parsed->int8_caches && caches[1]->getType() != caches[0]->getType()) {
       LITERT_ASSIGN_OR_RETURN(caches[1],
                               AddCastTensor(caches[1], caches[0]->getType()));
     }
     // The value cache: rows [1, H, L, D] when held transposed, else the
-    // model's columns [1, H, D, L] (through any view of them).
-    const bool rows = transposed_caches_.count(in[2].Get()) != 0;
+    // model's columns [1, H, D, L] (through any view of them). INT8 caches
+    // are never held transposed.
+    const bool rows =
+        !parsed->int8_caches && transposed_caches_.count(in[2].Get()) != 0;
     nvinfer1::Dims value_dims{};
     value_dims.nbDims = 4;
     value_dims.d[0] = 1;
@@ -17381,8 +17868,8 @@ class TensorRtGraphBuilder {
     }
     LITERT_ASSIGN_OR_RETURN(auto* topk, GetTensor(in[3]));
     LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[4]));
-    TrtPtr<nvinfer1::IPluginV3> plugin(
-        CreateQsaAttentionPlugin(p.scale, /*value_columns=*/!rows));
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateQsaAttentionPlugin(
+        p.scale, /*value_columns=*/!rows, p.k_scale, p.v_scale));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the QSA attention plugin");
@@ -17401,9 +17888,10 @@ class TensorRtGraphBuilder {
     owned_plugins_.push_back(std::move(plugin));
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX QSA attention: %d rows, %d heads on %d of "
-               "%d, %d keys, top %d blocks, values as %s",
+               "%d, %d keys, top %d blocks, values as %s%s",
                p.rows, p.q_heads, p.kv_heads, p.head_dim, p.cache_len,
-               p.block_topk, rows ? "rows" : "columns");
+               p.block_topk, rows ? "rows" : "columns",
+               parsed->int8_caches ? ", INT8 caches" : "");
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
@@ -17417,6 +17905,9 @@ class TensorRtGraphBuilder {
     }
     if (name == "odml.short_conv_step") {
       return LowerCompositeShortConvStep(op);
+    }
+    if (name == "odml.gated_delta_block") {
+      return LowerCompositeGatedDeltaBlock(op);
     }
     if (name == "odml.swiglu") {
       return LowerCompositeSwiglu(op);
@@ -17687,6 +18178,14 @@ class TensorRtGraphBuilder {
   // Produced tensors that already carry the boundary format (e.g. int8 cache
   // scatter results); MarkOutputs prefers these over the FP16 view.
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> raw_output_map_;
+  // The states that a plugin updates in place (NoteInPlaceState), by the
+  // LiteRT tensor of the updated state: the state it reads and the plugin
+  // output that holds the update.
+  struct InPlaceState {
+    LiteRtTensor input = nullptr;
+    nvinfer1::ITensor* written = nullptr;
+  };
+  std::unordered_map<LiteRtTensor, InPlaceState> in_place_states_;
   // The INT4 caches the engine declares as their INT8 bytes
   // (FindPackedInt4Caches); true for a value cache.
   std::unordered_map<LiteRtTensor, bool> packed_int4_caches_;
@@ -17697,8 +18196,9 @@ class TensorRtGraphBuilder {
   std::vector<std::string> output_names_;
   int next_name_id_ = 0;
   bool uses_cuda_subbyte_gemv_ = false;
-  // Whether the subgraph holds a gated_delta_update op, which puts its
-  // blockwise GEMMs on the int8 tensor cores by default: set by Build.
+  // Whether the subgraph holds a gated_delta_update op or the
+  // odml.gated_delta_block around one, which puts its blockwise GEMMs on the
+  // int8 tensor cores by default: set by Build.
   bool graph_has_gated_delta_net_ = false;
   // The weight store of the model, if the plugin weights stay out of the plan,
   // the plugin layers that read a segment of it, and the holders added for
@@ -17848,8 +18348,10 @@ bool IsTensorRtOpSupported(const Op& op) {
     case kLiteRtOpCodeTflLog:
     case kLiteRtOpCodeTflSqrt:
     case kLiteRtOpCodeTflAbs:
-    case kLiteRtOpCodeTflSign:
       result = IsUnaryActivationSupported(op);
+      break;
+    case kLiteRtOpCodeTflSign:
+      result = IsSignSupported(op);
       break;
     case kLiteRtOpCodeTflGelu:
       result = IsGeluSupported(op);

@@ -36,6 +36,7 @@ cuda_library(
     srcs = [
         "decode_attention.cu",
         "gated_delta.cu",
+        "gated_delta_block.cu",
         "gated_delta_net.cu",
         "global_attention.cu",
         "head_kernels.cu",
@@ -54,6 +55,7 @@ cuda_library(
     hdrs = [
         "decode_attention.h",
         "gated_delta.h",
+        "gated_delta_block.h",
         "gated_delta_net.h",
         "global_attention.h",
         "head_kernels.h",
@@ -96,6 +98,7 @@ cc_library(
     hdrs = [
         "decode_attention.h",
         "gated_delta.h",
+        "gated_delta_block.h",
         "gated_delta_net.h",
         "global_attention.h",
         "head_kernels.h",
@@ -285,9 +288,61 @@ cc_test(
     ],
 )
 
+# Host references of the Gated DeltaNet kernels, for tests.
+cc_library(
+    name = "gated_delta_reference",
+    testonly = 1,
+    hdrs = ["gated_delta_reference.h"],
+    tags = ["manual"],
+    deps = [":gemma4_head_kernels"],
+)
+
+# The references against the decompositions in closed form: needs no GPU.
+cc_test(
+    name = "gated_delta_reference_test",
+    srcs = ["gated_delta_reference_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gated_delta_reference",
+        ":gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
 cc_test(
     name = "gated_delta_test",
     srcs = ["gated_delta_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gated_delta_reference",
+        ":gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_net_test",
+    srcs = ["gated_delta_net_test.cc"],
     tags = [
         "exclusive",
         "manual",
@@ -308,13 +363,34 @@ cc_test(
 )
 
 cc_test(
-    name = "gated_delta_net_test",
-    srcs = ["gated_delta_net_test.cc"],
+    name = "gated_delta_block_test",
+    srcs = ["gated_delta_block_test.cc"],
     tags = [
         "exclusive",
         "manual",
         "requires-gpu",
     ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gated_delta_reference",
+        ":gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# What the gated delta block and the short convolution decide on the host:
+# needs no GPU.
+cc_test(
+    name = "gated_delta_block_params_test",
+    srcs = ["gated_delta_block_params_test.cc"],
+    tags = ["manual"],
     target_compatible_with = select({
         "//litert:linux_x86_64": [],
         "//litert:linux_aarch64": [],
@@ -602,6 +678,22 @@ cc_test(
     ],
 )
 
+# How the QSA indexer's selection shares a row's keys among its threads: host
+# arithmetic the kernels and their launches share.
+cc_library(
+    name = "qsa_select_plan",
+    hdrs = ["qsa_select_plan.h"],
+)
+
+cc_test(
+    name = "qsa_select_plan_test",
+    srcs = ["qsa_select_plan_test.cc"],
+    deps = [
+        ":qsa_select_plan",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Qwen 4's sparse attention (QSA): the indexer and the sparse attention of
 # odml.qsa_indexer_update and odml.sparse_sdpa_transposed. Their own archive,
 # so the kernels above do not rebuild with them.
@@ -628,6 +720,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":qsa_select_plan",
         "@local_cuda//:cuda_runtime",
     ],
 )
@@ -681,6 +774,25 @@ cc_test(
     deps = [
         ":qsa_kernels",
         ":qsa_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# What the sparse attention launch decides on the host: needs no GPU.
+cc_test(
+    name = "qsa_attention_params_test",
+    srcs = ["qsa_attention_params_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":qsa_kernels",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

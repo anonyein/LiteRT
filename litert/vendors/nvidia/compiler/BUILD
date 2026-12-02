@@ -287,11 +287,58 @@ cc_library(
 )
 
 cc_library(
+    name = "moe_scale_blocks",
+    hdrs = ["moe_scale_blocks.h"],
+)
+
+cc_test(
+    name = "moe_scale_blocks_test",
+    srcs = ["moe_scale_blocks_test.cc"],
+    deps = [
+        ":moe_scale_blocks",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The ops of the position preamble of a graph with QSA composites that the
+# default partition policy takes into the engine: predicates over the graph,
+# without TensorRT.
+cc_library(
+    name = "qsa_position_preamble",
+    hdrs = ["qsa_position_preamble.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "qsa_position_preamble_test",
+    srcs = ["qsa_position_preamble_test.cc"],
+    deps = [
+        ":qsa_position_preamble",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
+cc_library(
     name = "moe_plugin",
     srcs = ["moe_plugin.cc"],
     hdrs = ["moe_plugin.h"],
     tags = ["manual"],
     deps = [
+        ":moe_scale_blocks",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@local_cuda//:cuda_headers",
@@ -510,9 +557,11 @@ cc_library(
         ":int8_cache_write_plugin",
         ":lut_linear_plugin",
         ":moe_plugin",
+        ":moe_scale_blocks",
         ":ple_tail_plugin",
         ":qkv_norm_rope_plugin",
         ":qsa_attention_plugin",
+        ":qsa_position_preamble",
         ":quant_attention_plugin",
         ":quant_linear_plugin",
         ":slot_plugins",
@@ -728,6 +777,7 @@ cc_test(
     }),
     deps = [
         ":compiler_plugin",
+        ":quant_attention_test_graph",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
@@ -743,6 +793,7 @@ cc_test(
         "//litert/vendors/nvidia:windows_compat",
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
     ],
 )
 
@@ -776,6 +827,7 @@ litert_dynamic_lib(
         "//litert:litert_friends",
     ],
     deps = [
+        ":qsa_position_preamble",
         ":tensorrt_graph_builder",
         ":weight_holder_calibration",
         ":weight_store_builder",
@@ -832,6 +884,29 @@ cc_library(
 )
 
 cc_test(
+    name = "qsa_attention_plugin_test",
+    srcs = ["qsa_attention_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":qsa_attention_plugin",
+        "//litert/vendors/nvidia/trtllm:qsa_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
     name = "qsa_graph_test",
     srcs = ["qsa_graph_test.cc"],
     env = {
@@ -858,7 +933,114 @@ cc_test(
         "//litert/cc:litert_buffer_ref",
         "//litert/compiler/cc:litert_model",
         "//litert/core/model",
+        "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia/trtllm:qsa_reference",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The ops of a position preamble through the graph builder: the INT32 SIGN's
+# lowering, and SELECT and table lookups by it.
+cc_test(
+    name = "qsa_position_preamble_graph_test",
+    srcs = ["qsa_position_preamble_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":qsa_position_preamble",
+        ":quant_attention_test_graph",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "gated_delta_plugin_test",
+    srcs = ["gated_delta_plugin_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gated_delta_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# The Gated DeltaNet composites of an exported graph through the graph
+# builder and their plugins.
+cc_test(
+    name = "gated_delta_block_graph_test",
+    srcs = ["gated_delta_block_graph_test.cc"],
+    env = {
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS": "0",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":quant_attention_test_graph",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "//litert/vendors/nvidia/trtllm:gated_delta_reference",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "//litert/vendors/nvidia/trtllm:qsa_reference",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",

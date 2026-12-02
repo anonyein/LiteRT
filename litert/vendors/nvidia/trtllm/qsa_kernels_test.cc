@@ -18,7 +18,8 @@
 // completed block, right-padded chunks, fewer blocks than block_topk, ties,
 // repeated and out-of-range selections, rows that see nothing), random
 // shapes and types, the 27B's shapes up to a 128k context, and the row model
-// of the batched and tree steps.
+// of the batched and tree steps; and INT8 caches against FP32 caches of the
+// reals they hold.
 
 #include <algorithm>
 #include <cmath>
@@ -498,15 +499,17 @@ TEST(QsaIndexerTest, TwoStageSelectionKeepsTiesAcrossChunks) {
 // A step of `rows` rows (1 or 2) over `values.size()` complete blocks whose
 // scores are, for every row, in the order of `values` (queries of ones
 // against constant pool rows; multiples of 1/4096 below 1 sum exactly, so
-// equal values tie exactly).
-IndexerCase ScoredBlocks(const std::vector<float>& values, int topk,
-                         int rows) {
+// equal values tie exactly). The rows hold `max_blocks` blocks: one more than
+// the complete ones when 0.
+IndexerCase ScoredBlocks(const std::vector<float>& values, int topk, int rows,
+                         int max_blocks = 0) {
   ref::IndexerShape shape;
   shape.rows = rows;
   shape.index_heads = 1;
   shape.index_dim = 16;
   shape.rotary_dim = 8;
-  shape.max_blocks = static_cast<int>(values.size()) + 1;
+  shape.max_blocks =
+      max_blocks > 0 ? max_blocks : static_cast<int>(values.size()) + 1;
   shape.block_topk = topk;
   shape.mask_len = 4 * shape.max_blocks;
   IndexerCase c =
@@ -602,6 +605,140 @@ TEST(QsaIndexerTest, RowSelectionPaths) {
       check(values, "many above a loose bound");
     }
   }
+}
+
+// The selections of a step of `rows` rows (1 or 2) whose rows hold
+// `max_blocks` blocks, for `topk` places, over score layouts that put the
+// best blocks where a stage of the selection could lose them: in one of its
+// chunks, at the row's end, tied across chunks, among hidden blocks, and in
+// contexts much shorter than the rows.
+void CheckLongRowSelection(int max_blocks, int topk, int rows) {
+  const int blocks = max_blocks - 1;
+  // Multiples of 2^-19 below 1: 16 of them sum exactly.
+  const auto value = [](uint32_t m) {
+    return static_cast<float>(m) / 524288.0f;
+  };
+  const auto expect = [&](const IndexerCase& c,
+                          const std::vector<int32_t>& want,
+                          const std::string& what) {
+    const IndexerRun run = RunIndexer(c);
+    for (int r = 0; r < rows; ++r) {
+      const std::vector<int32_t> got(run.topk.begin() + r * topk,
+                                     run.topk.begin() + (r + 1) * topk);
+      EXPECT_EQ(got, want) << what << ": rows of " << max_blocks
+                           << " blocks for " << topk << " places, row " << r
+                           << " of " << rows;
+    }
+  };
+  const auto check = [&](const std::vector<float>& values,
+                         const std::string& what) {
+    expect(ScoredBlocks(values, topk, rows, max_blocks),
+           BestBlocks(values, topk), what);
+  };
+  // Fewer complete blocks than places: every one of them, without scores.
+  check(std::vector<float>(100, value(7)), "a short context");
+  {
+    // One block more than places: all but the lowest.
+    std::vector<float> values(topk + 1);
+    for (int b = 0; b <= topk; ++b) values[b] = value(1000 + b);
+    values[40] = value(1);
+    check(values, "one block more than places");
+  }
+  std::vector<float> values(blocks, value(100));
+  check(values, "every score tied");
+  // More of the best than places within a few hundred blocks: one chunk of
+  // a first stage holds them all.
+  const int crowd = blocks / 2 / 8192 * 8192 + 100;
+  for (int i = 0; i < topk + 40; ++i) {
+    values[crowd + i] = value(200 + (i * 7919u) % 1024u);
+  }
+  check(values, "the best in one chunk");
+  // Half of the best close the row; ties from its start take the rest.
+  std::fill(values.begin(), values.end(), value(100));
+  for (int i = 0; i < topk / 2; ++i) values[blocks - 1 - i] = value(200 + i);
+  check(values, "the best at the end and ties from the start");
+  // Ties at the threshold all over the row: 100 distinct scores, then 600
+  // equal ones for the other places.
+  std::fill(values.begin(), values.end(), value(100));
+  for (int i = 0; i < 600; ++i) {
+    values[(i * (blocks / 600) + 5) % blocks] = value(150);
+  }
+  for (int i = 0; i < 100; ++i) {
+    values[(i * (blocks / 100) + 13) % blocks] = value(200 + i);
+  }
+  check(values, "ties at the threshold");
+  // Distinct scores everywhere.
+  for (int b = 0; b < blocks; ++b) {
+    values[b] = value((static_cast<uint32_t>(b) * 40503u) % 524288u);
+  }
+  check(values, "distinct");
+  {
+    // Two of three blocks hidden: the best of the others.
+    IndexerCase c = ScoredBlocks(values, topk, rows, max_blocks);
+    std::vector<float> seen = values;
+    for (int b = 0; b < blocks; ++b) {
+      if (b % 3 == 0) continue;
+      seen[b] = -1.0f;
+      for (int r = 0; r < rows; ++r) c.mask.Set(r, 4 * b + 1, false);
+    }
+    expect(c, BestBlocks(seen, topk), "two of three hidden");
+  }
+  {
+    // Fewer candidates than places: about 100 blocks all over the row.
+    IndexerCase c = ScoredBlocks(values, topk, rows, max_blocks);
+    std::vector<int32_t> want;
+    for (int b = 0; b < blocks; ++b) {
+      if (b % (blocks / 100) == 0) {
+        want.push_back(b);
+      } else {
+        for (int r = 0; r < rows; ++r) c.mask.Set(r, 4 * b + 1, false);
+      }
+    }
+    want.resize(topk, -1);
+    expect(c, want, "few candidates");
+  }
+}
+
+// Rows longer than one CTA's registers hold select in two stages: the best of
+// each chunk of blocks, then the best of those candidates in one CTA. The
+// chunks grow with the row, so that the second stage holds every candidate: a
+// row of 2^18 blocks (a context of 2^20 tokens) with 512 places takes 64
+// chunks of 4,096 blocks, where 128 chunks of 2,048 would leave the second
+// stage twice the candidates it reads. Rows of that context for the fewest
+// places that need the larger chunks, of a few blocks more (no multiple of 4,
+// and a last chunk of a few blocks), and of twice the context too.
+TEST(QsaIndexerTest, LongRowsSelectAmongEveryChunksCandidates) {
+  CheckLongRowSelection(1 << 18, 512, 1);
+  CheckLongRowSelection(1 << 18, 512, 2);
+  CheckLongRowSelection(1 << 18, 257, 2);
+  CheckLongRowSelection((1 << 18) + 5, 512, 2);
+  CheckLongRowSelection(1 << 19, 512, 2);
+}
+
+// Random keys and the queries of several heads at 2^18 blocks, against the
+// reference: a step that completes a block.
+TEST(QsaIndexerTest, LongRowsMatchTheReference) {
+  ref::IndexerShape shape;
+  shape.rows = 2;
+  shape.index_heads = 8;
+  shape.index_dim = 64;
+  shape.rotary_dim = 32;
+  shape.max_blocks = 1 << 18;
+  shape.block_topk = 512;
+  shape.mask_len = 4 << 18;
+  shape.scale = 1.0f / std::sqrt(64.0f);
+  IndexerCase c = MakeIndexerCase(shape, (4 << 18) - 6, 17);
+  c.q_type = kLiteRtNvidiaQsaBFloat16;
+  CheckIndexer(c, "2^18 blocks");
+}
+
+// Rows that neither the registers of one CTA nor the candidates of two
+// stages hold select from the scores in memory: more places than a quarter
+// of the smallest chunk, or more blocks than the largest chunks leave few
+// enough candidates of.
+TEST(QsaIndexerTest, LongestRowsSelectFromTheScoresInMemory) {
+  CheckLongRowSelection(40000, 513, 2);
+  CheckLongRowSelection((1 << 19) + 2, 512, 1);
 }
 
 TEST(QsaIndexerTest, AllTiedScoresTakeTheLowestBlocks) {
@@ -974,11 +1111,32 @@ struct AttentionCase {
   ref::AttentionShape shape;
   int32_t q_type = kLiteRtNvidiaQsaFloat32;
   int32_t cache_type = kLiteRtNvidiaQsaFloat32;
+  // Of INT8 caches.
+  float k_scale = 0.0f;
+  float v_scale = 0.0f;
   bool bool_mask = true;
   std::vector<float> q, k, v;
   std::vector<int32_t> topk;
   HostMask mask{1, 4};
 };
+
+// A cache's floats in its element type: AsType, or for INT8 caches the
+// nearest int8 values of `scale` (saturated), which the kernel then sees as
+// the FP32 products of the two.
+Typed AsCache(const std::vector<float>& values, int32_t type, float scale) {
+  if (type != kLiteRtNvidiaQsaCacheInt8) return AsType(values, type);
+  Typed typed;
+  typed.bytes.resize(values.size());
+  typed.held.resize(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    const float rounded = std::nearbyint(values[i] / scale);
+    const int8_t value =
+        static_cast<int8_t>(std::min(127.0f, std::max(-128.0f, rounded)));
+    typed.bytes[i] = static_cast<uint8_t>(value);
+    typed.held[i] = static_cast<float>(value) * scale;
+  }
+  return typed;
+}
 
 std::vector<float> RunAttention(const AttentionCase& c,
                                 const LiteRtNvidiaQsaRows* rows = nullptr,
@@ -998,10 +1156,12 @@ std::vector<float> RunAttention(const AttentionCase& c,
                      : c.bool_mask   ? kLiteRtNvidiaQsaMaskBool
                                      : kLiteRtNvidiaQsaMaskFloat;
   params.scale = s.scale;
+  params.k_scale = c.k_scale;
+  params.v_scale = c.v_scale;
   EXPECT_TRUE(LiteRtNvidiaQsaAttentionSupports(&params));
   const Typed q = AsType(c.q, c.q_type);
-  const Typed k = AsType(c.k, c.cache_type);
-  const Typed v = AsType(c.v, c.cache_type);
+  const Typed k = AsCache(c.k, c.cache_type, c.k_scale);
+  const Typed v = AsCache(c.v, c.cache_type, c.v_scale);
   Device q_d = Upload(q.bytes), k_d = Upload(k.bytes), v_d = Upload(v.bytes);
   Device topk_d = Upload(c.topk);
   Device mask_d = rows != nullptr ? Allocate(4) : c.mask.Upload(c.bool_mask);
@@ -1022,8 +1182,8 @@ std::vector<float> RunAttention(const AttentionCase& c,
 
 void CheckAttention(AttentionCase c, const std::string& what) {
   c.q = AsType(c.q, c.q_type).held;
-  c.k = AsType(c.k, c.cache_type).held;
-  c.v = AsType(c.v, c.cache_type).held;
+  c.k = AsCache(c.k, c.cache_type, c.k_scale).held;
+  c.v = AsCache(c.v, c.cache_type, c.v_scale).held;
   const std::vector<float> got = RunAttention(c);
   const auto mask = c.mask.View(c.bool_mask);
   const std::vector<float> want = ref::SparseAttention(
@@ -1306,6 +1466,64 @@ TEST(QsaAttentionTest, SeveralRowsTilesSlicesAndPartlySeenBlocks) {
         CheckAttention(c, "dim " + std::to_string(dim) + " rows " +
                               std::to_string(rows) + " holes " +
                               std::to_string(holes));
+      }
+    }
+  }
+}
+
+// INT8 caches with a scale for the keys and one for the values: values as
+// rows and as columns, one row and several, the three head sizes, values at
+// both ends of the range, a cache past a multiple of 4. Against the reference
+// over the reals the caches hold, and bit for bit against FP32 caches that
+// hold those reals, which is what the kernel makes of the INT8 ones as it
+// loads them.
+TEST(QsaAttentionTest, Int8CachesMatchTheReferenceAndFloatCachesOfTheirReals) {
+  int seed = 700;
+  for (int dim : {64, 128, 256}) {
+    for (int rows : {1, 3, 17}) {
+      for (bool columns : {false, true}) {
+        ++seed;
+        ref::AttentionShape shape;
+        shape.rows = rows;
+        shape.kv_heads = std::vector<int>{1, 2, 4}[seed % 3];
+        shape.q_heads = shape.kv_heads * std::vector<int>{1, 3, 6}[seed % 3];
+        shape.head_dim = dim;
+        shape.cache_len = std::vector<int>{4096, 1027, 8192}[seed % 3];
+        shape.block_topk = std::vector<int>{8, 64, 512}[seed % 3];
+        shape.scale = 1.0f / std::sqrt(static_cast<float>(dim));
+        shape.value_columns = columns;
+        AttentionCase c = MakeAttentionCase(shape, seed);
+        c.q_type = (seed % 3 == 0)   ? kLiteRtNvidiaQsaFloat32
+                   : (seed % 3 == 1) ? kLiteRtNvidiaQsaFloat16
+                                     : kLiteRtNvidiaQsaBFloat16;
+        c.cache_type = kLiteRtNvidiaQsaCacheInt8;
+        // The keys beyond 0.85 either way saturate at -128 and 127.
+        c.k_scale = 0.0067f;
+        c.v_scale = 0.0113f;
+        c.bool_mask = seed % 2 == 0;
+        const int pos0 = shape.cache_len - rows - seed % 7;
+        c.mask.Causal(pos0, rows, seed % 5 == 0 ? 2001 : 0);
+        SelectRandomBlocks(c, pos0, seed);
+        const std::string what = "dim " + std::to_string(dim) + " rows " +
+                                 std::to_string(rows) +
+                                 (columns ? " columns" : " rows of values");
+        CheckAttention(c, what);
+        AttentionCase reals = c;
+        reals.cache_type = kLiteRtNvidiaQsaFloat32;
+        reals.k = AsCache(c.k, c.cache_type, c.k_scale).held;
+        reals.v = AsCache(c.v, c.cache_type, c.v_scale).held;
+        const std::vector<float> got = RunAttention(c);
+        const std::vector<float> of_reals = RunAttention(reals);
+        ASSERT_EQ(got.size(), of_reals.size()) << what;
+        size_t differing = 0;
+        float widest = 0.0f;
+        for (size_t i = 0; i < got.size(); ++i) {
+          if (got[i] == of_reals[i]) continue;
+          ++differing;
+          widest = std::max(widest, std::fabs(got[i] - of_reals[i]));
+        }
+        EXPECT_EQ(differing, 0u) << what << ": of " << got.size()
+                                 << " values, the widest difference " << widest;
       }
     }
   }

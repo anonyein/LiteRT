@@ -336,8 +336,6 @@ WEBGPU_BASE_DONT_REGISTER = [
     "MoeExperts",  # ML Drift WebGPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
     "scaled_dot_product_attention",
     "Dequantize.*(i8|u8|i4)",  # ML Drift WebGPU does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-    # TODO(b/481055324): Re-enable once IrModel supports runtime FP16 -> FP32 Dequantize without SIGABRT.
-    "Dequantize.*_f16",
 ]
 
 WEBGPU_MACOS_OVERRIDES = [
@@ -1072,8 +1070,6 @@ litert_define_ats(
         "RuntimeBmm.*(i4|i8)",  # GPU odml.runtime_bmm quantized external_weights expects RHS pre-swizzled by odml.cache_update
         "MoeExperts",  # ML Drift GPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "Dequantize.*(i8|u8|i4)",  # ML Drift OpenCL does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-        # TODO(b/481055324): Re-enable once IrModel supports runtime FP16 -> FP32 Dequantize without SIGABRT.
-        "Dequantize.*_f16",
         # TODO(b/576190160): Investigate GroupNorm numerical mismatch and SIGKILL on Qualcomm S26 (Adreno 840).
         "GroupNorm",
         "hf_all_minilm_l6_v2",
@@ -1347,8 +1343,6 @@ litert_define_ats(
         "MoeExperts",  # ML Drift Metal delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "scaled_dot_product_attention",
         "Dequantize.*(i8|u8|i4)",  # ML Drift Metal does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-        # TODO(b/481055324): Re-enable once IrModel supports runtime FP16 -> FP32 Dequantize without SIGABRT.
-        "Dequantize.*_f16",
     ],
     extra_flags = [
         "--data_seed=42",
@@ -1551,6 +1545,7 @@ litert_test(
         ":configure",
         ":inference_fixture",
         ":register",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         ":register_transformer_layer",
@@ -1596,6 +1591,7 @@ litert_test(
         ":configure",
         ":inference_fixture",
         ":register",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         ":register_transformer_layer",
@@ -1631,6 +1627,7 @@ litert_test(
         ":configure",
         ":inference_fixture",
         ":register",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         ":register_transformer_layer",
@@ -2248,6 +2245,23 @@ cc_library(
 )
 
 cc_library(
+    name = "register_buffer_aliasing",
+    testonly = True,
+    srcs = ["register_buffer_aliasing.cc"],
+    hdrs = ["register_buffer_aliasing.h"],
+    copts = commandline_flag_copts(),
+    deps = [
+        ":compile_fixture",
+        ":configure",
+        ":inference_fixture",
+        ":register",
+        "//litert/cc/internal:litert_detail",
+        "//litert/test/generators:buffer_aliasing",
+        "//litert/test/generators:common",
+    ],
+)
+
+cc_library(
     name = "register_transformer_layer",
     testonly = True,
     srcs = ["register_transformer_layer.cc"],
@@ -2633,6 +2647,7 @@ cc_test(
         ":compile_fixture",
         ":configure",
         ":inference_fixture",
+        ":register_buffer_aliasing",
         ":register_composite_ops",
         ":register_single_ops",
         "//litert/c:litert_op_code",
