@@ -1402,6 +1402,27 @@ jobs:
           TF_NEED_ANDROID: 1
           TF_SET_ANDROID_WORKSPACE: 1
 
+      - name: Use C++20 for TensorFlow and XLA builds
+        run: |
+          # XLA concurrency headers now require C++20 concepts and requires clauses.
+          # Update explicit C++17 flags too: script/config flags can override RC defaults.
+          python3 <<'PYEOF'
+          from pathlib import Path
+          import re
+
+          for filename in ('.bazelrc', '.tf_configure.bazelrc', 'ci/build_android_package.sh'):
+              path = Path(filename)
+              if not path.exists():
+                  if filename == '.tf_configure.bazelrc':
+                      continue
+                  raise SystemExit(f'Missing required build configuration: {filename}')
+              content, count = re.subn(r'(--?std=)(gnu\+\+|c\+\+)17\b', r'\g<1>\g<2>20', path.read_text())
+              path.write_text(content)
+              print(f'{filename}: updated {count} C++17 flags to C++20')
+          PYEOF
+          echo 'build --cxxopt=-std=c++20' >> .bazelrc
+          echo 'build --host_cxxopt=-std=c++20' >> .bazelrc
+
       # 打印当前的 .bazelrc 以便调试
       - name: Dump .bazelrc after configure
         run: |
@@ -1940,7 +1961,7 @@ jobs:
             --noexperimental_cc_shared_library \
             --noincompatible_remove_legacy_whole_archive \
             -c opt \
-            --cxxopt=--std=c++17 \
+            --cxxopt=--std=c++20 \
             --config=android_arm64 \
             --fat_apk_cpu=x86,x86_64,arm64-v8a,armeabi-v7a \
             @XNNPACK//:XNNPACK \
@@ -2041,7 +2062,7 @@ jobs:
               --noexperimental_cc_shared_library \
               --noincompatible_remove_legacy_whole_archive \
               -c opt \
-              --cxxopt=--std=c++17 \
+              --cxxopt=--std=c++20 \
               --config=$arch \
               --fat_apk_cpu=x86,x86_64,arm64-v8a,armeabi-v7a \
               @XNNPACK//:XNNPACK \
@@ -2060,7 +2081,7 @@ jobs:
               --noexperimental_cc_shared_library \
               --noincompatible_remove_legacy_whole_archive \
               -c opt \
-              --cxxopt=--std=c++17 \
+              --cxxopt=--std=c++20 \
               --config=$arch \
               --fat_apk_cpu=x86,x86_64,arm64-v8a,armeabi-v7a \
               @hwloc//:hwloc \
