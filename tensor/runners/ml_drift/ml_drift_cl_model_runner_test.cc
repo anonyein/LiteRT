@@ -309,7 +309,9 @@ TEST(MlDriftModelRunnerTest, MlDriftBufferIO) {
 TEST(MlDriftClBackendTest, StagingUploadThresholdStorageAndOverride) {
   ml_drift::cl::Environment env;
   ASSERT_OK(MlDriftClBackend::InitEnvironment(&env));
-  const bool is_mali = env.device().GetInfo().IsMali();
+  // Mali and NVIDIA GPUs always upload directly.
+  const bool direct_upload_gpu = env.device().GetInfo().IsMali() ||
+                                 env.device().GetInfo().IsNvidia();
   ml_drift::TensorDescriptor buffer_desc(ml_drift::DataType::kFloat32,
                                          ml_drift::TensorStorageType::kBuffer,
                                          ml_drift::Layout::kLinear);
@@ -318,7 +320,7 @@ TEST(MlDriftClBackendTest, StagingUploadThresholdStorageAndOverride) {
       &env, buffer_desc, /*data_size=*/1024));
   EXPECT_EQ(MlDriftClBackend::UseStagingUploadForConstTensor(
                 &env, buffer_desc, kLargeBytes),
-            !is_mali);
+            !direct_upload_gpu);
   ml_drift::TensorDescriptor texture_desc(
       ml_drift::DataType::kFloat32, ml_drift::TensorStorageType::kTexture2D,
       ml_drift::Layout::kHWC);
