@@ -1318,6 +1318,9 @@ jobs:
           # 避免 TF master 引入的 rules_cc 0.2.20 触发 cc_compatibility_proxy cycle。
           echo "build --override_repository=rules_cc=/tmp/rules_cc" >> .bazelrc
           echo "build --override_repository=rules_ml_toolchain=/tmp/rules_ml_toolchain" >> .bazelrc
+          # The default GCC 8.4 host sysroot lacks C++20 <span> and <concepts>.
+          # Select matching GCC 12 headers and libraries for Linux build tools.
+          echo "build --repo_env=SYSROOT_DIST=linux_glibc_2_35" >> .bazelrc
           # 注意：cpuinfo 的 override 放到后续 "Override cpuinfo with fixed repository" 步骤里，
           # 因为 /tmp/cpuinfo_fixed 需要先由 "Prepare fixed cpuinfo repository" 步骤克隆+重写 BUILD。
           # 这里不写 --override_repository=cpuinfo=... 以免该步骤尚未生成 /tmp/cpuinfo_fixed 时
@@ -1951,6 +1954,12 @@ jobs:
 
 
       # ======================= 预热 XNNPACK（完全匹配最终打包参数） =======================
+      - name: Pre-build C++20 host tools and XLA concurrency
+        run: |
+          bazel build --verbose_failures \
+            @flatbuffers//:flatc \
+            @xla//xla/tsl/concurrency:async_value
+
       - name: Pre-build XNNPACK for arm64 (compile check)
         run: |
           echo "=== Warming XNNPACK with same config as final package ==="
