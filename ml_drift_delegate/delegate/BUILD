@@ -141,6 +141,7 @@ cc_library(
         "@opencl_headers",
     ] + select({
         "@org_tensorflow//tensorflow:android": ["@ml_drift//ml_drift/cl:gl_interop"],
+        "//litert/build_common:linux_opengl_enabled": ["@ml_drift//ml_drift/cl:gl_interop"],
         "//conditions:default": [],
     }) + gles_deps(),
 )
@@ -434,11 +435,13 @@ objc_library(
 #     srcs = ["shared_vulkan_env.cc"],
 #     hdrs = ["shared_vulkan_env.h"],
 #     deps = [
+#         "@com_google_absl//absl/base:core_headers",
 #         "@com_google_absl//absl/functional:function_ref",
 #         "@com_google_absl//absl/log:absl_log",
 #         "@com_google_absl//absl/status",
 #         "@com_google_absl//absl/status:status_macros",
 #         "@com_google_absl//absl/status:statusor",
+#         "@com_google_absl//absl/synchronization",
 #         "@ml_drift//ml_drift/syrtis:command_buffer",
 #         "@ml_drift//ml_drift/syrtis:environment",
 #         "@ml_drift//ml_drift/syrtis:queue",
@@ -457,6 +460,7 @@ objc_library(
 #         "@com_google_absl//absl/cleanup",
 #         "@com_google_absl//absl/status",
 #         "@com_google_absl//absl/status:status_matchers",
+#         "@com_google_absl//absl/synchronization",
 #         "@ml_drift//ml_drift/common:gpu_info",
 #         "@ml_drift//ml_drift/syrtis:environment",
 #         "@ml_drift//ml_drift/syrtis:vulkan_wrapper",
@@ -848,6 +852,10 @@ cc_library(
         "@ml_drift//ml_drift/common:precision",
     ] + select({
         "@org_tensorflow//tensorflow:android": [
+            "@ml_drift//ml_drift/cl:gl_interop",
+            "@ml_drift//ml_drift/gl:egl_environment",
+        ],
+        "//litert/build_common:linux_opengl_enabled": [
             "@ml_drift//ml_drift/cl:gl_interop",
             "@ml_drift//ml_drift/gl:egl_environment",
         ],
@@ -1290,6 +1298,7 @@ objc_library(
 #         "@com_google_absl//absl/synchronization",
 #         "@ml_drift//ml_drift/common:precision",
 #         "@ml_drift//ml_drift/syrtis:environment",
+#         "@ml_drift//ml_drift/syrtis:vulkan_wrapper",
 #         "//litert/c:litert_any",
 #         "//litert/c:litert_common",
 #         "//litert/c:litert_environment_options_header",
@@ -1406,6 +1415,7 @@ cc_library(
 #         "//tflite:framework",
 #         "//tflite/c:common",
 #         "//tflite/kernels:builtin_ops",
+#         "@arm_vulkan_ml_dep_vulkan_headers//:vulkan_headers",
 #         "//third_party/vulkan_loader",
 #     ],
 # )
@@ -1453,6 +1463,9 @@ cc_library(
         "@opencl_headers",
     ] + select({
         "@org_tensorflow//tensorflow:android": [
+            "@ml_drift//ml_drift/cl:gl_interop",
+        ],
+        "//litert/build_common:linux_opengl_enabled": [
             "@ml_drift//ml_drift/cl:gl_interop",
         ],
         "//conditions:default": [],

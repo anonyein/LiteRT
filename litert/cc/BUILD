@@ -273,9 +273,11 @@ cc_test(
     srcs = ["litert_environment_options_test.cc"],
     deps = [
         ":litert_any",
+        ":litert_common",
         ":litert_environment",
         ":litert_environment_options",
         ":litert_expected",
+        "//litert/c:litert_common",
         "//litert/c:litert_environment_options",
         "@com_google_googletest//:gtest_main",
     ],
@@ -438,6 +440,14 @@ litert_device_test(
 #             "@ml_drift//ml_drift/gl:portable",
 #             "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator",  # buildcleaner: keep
 #         ],
+#         "//litert/build_common:linux_opengl_enabled": [
+#             "@ml_drift//ml_drift/cl:cl_device",
+#             "@ml_drift//ml_drift/cl:gl_interop",
+#             "@ml_drift//ml_drift/cl:opencl_wrapper",
+#             "@ml_drift//ml_drift/gl:egl_environment",
+#             "@ml_drift//ml_drift/gl:portable",
+#             "//litert/runtime/accelerators/gpu:ml_drift_cl_gl_accelerator",  # buildcleaner: keep
+#         ],
 #         "//conditions:default": [
 #             "//litert/runtime/accelerators/gpu:ml_drift_cl_accelerator",  # buildcleaner: keep
 #         ],
@@ -544,13 +554,18 @@ litert_device_test(
 #     deps = [
 #         ":litert_common",
 #         ":litert_compiled_model",
+#         ":litert_element_type",
 #         ":litert_environment",
+#         ":litert_environment_options",
 #         ":litert_event",
 #         ":litert_expected",
+#         ":litert_layout",
 #         ":litert_macros",
 #         ":litert_model",
 #         ":litert_options",
+#         ":litert_ranked_tensor_type",
 #         ":litert_tensor_buffer",
+#         ":litert_tensor_buffer_types",
 #         "@com_google_googletest//:gtest_main",
 #         "@com_google_absl//absl/debugging:leak_check",
 #         "@com_google_absl//absl/log:absl_log",
@@ -569,6 +584,7 @@ litert_device_test(
 #         "//litert/test:common",
 #         "//litert/test:matchers",
 #         "//litert/test:simple_model",
+#         "@arm_vulkan_ml_dep_vulkan_headers//:vulkan_headers",
 #         "//third_party/vulkan_loader",
 #     ],
 # )
@@ -1243,6 +1259,10 @@ cc_test(
 #         "@opencl_headers",
 #     ] + select({
 #         "//litert:android": [
+#             "@ml_drift//ml_drift/cl:gl_interop",
+#             "@ml_drift//ml_drift/gl:egl_environment",
+#         ],
+#         "//litert/build_common:linux_opengl_enabled": [
 #             "@ml_drift//ml_drift/cl:gl_interop",
 #             "@ml_drift//ml_drift/gl:egl_environment",
 #         ],
