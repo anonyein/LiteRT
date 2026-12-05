@@ -16,6 +16,7 @@
 set -ex
 
 # Run this script under the root directory.
+# Optional first argument: all (default), standard, or select-tf-ops.
 
 # Expected env variables:
 #  - (Optional) RELEASE_VERSION (default=0.0.0-nightly-SNAPSHOT)
@@ -23,6 +24,12 @@ set -ex
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GEN_DIR="${SCRIPT_DIR}/gen"
+PACKAGE_GROUP="${1:-all}"
+case "$PACKAGE_GROUP" in
+  all|standard|select-tf-ops) ;;
+  *) echo "Unknown package group: $PACKAGE_GROUP" >&2; exit 1 ;;
+esac
+export VERSION="${RELEASE_VERSION:-0.0.0-nightly-SNAPSHOT}"
 
 # Builds pom file for TFLite artifacts.
 #
@@ -194,6 +201,21 @@ BUILD_FLAGS=("-c" "opt" \
 # Merge extra config flags from the environment
 BUILD_FLAGS+=(${BAZEL_CONFIG_FLAGS})
 
+build_select_tf_ops() {
+  bazel build "${BUILD_FLAGS[@]}" \
+      --config=monolithic --define=TENSORFLOW_PROTOS=lite \
+      --copt=-mno-sse4 --copt=-mno-sse4a --copt=-mno-sse4.1 --copt=-mno-sse4.2 \
+      //tflite/java:tensorflow-lite-select-tf-ops
+
+  prepare_pom_and_artifact "litert-select-tf-ops" "LiteRT with selected TF Ops" \
+      "bazel-bin/tflite/java/tensorflow-lite-select-tf-ops.aar" \
+      "${VERSION}"
+}
+
+if [[ "$PACKAGE_GROUP" == "select-tf-ops" ]]; then
+  build_select_tf_ops
+  exit 0
+fi
 
 if [[ "$BUILD_LITERT_KOTLIN_API" == "true" ]]; then
   echo "Building Litert Kotlin API."
@@ -223,8 +245,6 @@ bazel build "${BUILD_FLAGS[@]}" \
     //tflite/acceleration/configuration:nnapi_plugin
     # //tflite/delegates/hexagon/java:tensorflow-lite-hexagon
 
-export VERSION="${RELEASE_VERSION:-0.0.0-nightly-SNAPSHOT}"
-
 prepare_pom_and_artifact "litert-api" "LiteRT API" \
     "bazel-bin/tflite/java/tensorflow-lite-api.aar" "${VERSION}"
 prepare_pom_and_artifact "litert" "LiteRT implementation" \
@@ -253,12 +273,6 @@ if [[ "$VERSION" == "0.0.0-nightly-SNAPSHOT" && "$IS_PRESUBMIT_JOB" != "true" ]]
       "0.0.0-nightly-debug-SNAPSHOT" --depends-api
 fi
 
-# No need to build select-tf-ops for now.
-bazel build "${BUILD_FLAGS[@]}" \
-    --config=monolithic --define=TENSORFLOW_PROTOS=lite \
-    --copt=-mno-sse4 --copt=-mno-sse4a --copt=-mno-sse4.1 --copt=-mno-sse4.2 \
-    //tflite/java:tensorflow-lite-select-tf-ops
-
-prepare_pom_and_artifact "litert-select-tf-ops" "LiteRT with selected TF Ops" \
-    "bazel-bin/tflite/java/tensorflow-lite-select-tf-ops.aar" \
-    "${VERSION}"
+if [[ "$PACKAGE_GROUP" == "all" ]]; then
+  build_select_tf_ops
+fi
