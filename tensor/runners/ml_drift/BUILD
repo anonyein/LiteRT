@@ -277,6 +277,7 @@ cc_test(
     deps = [
         ":compiled_ml_drift_model_runner",
         ":ml_drift_dummy_weight_creator",
+        "//tensor/backends/ml_drift:ml_drift_helpers",
         "//tensor/utils:matchers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
@@ -348,6 +349,7 @@ cc_test(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
         "@ml_drift//ml_drift/common:gpu_info",
         "@ml_drift//ml_drift/common:model",
         "@ml_drift//ml_drift/common:precision",
