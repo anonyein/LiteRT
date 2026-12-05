@@ -64,6 +64,7 @@ limitations under the License.
 #include "tensor/arithmetic.h"
 #include "tensor/arithmetic_graph.h"
 #include "tensor/backends/ml_drift/hoisted_quantized_fc.h"
+#include "tensor/backends/ml_drift/metal_decode_quantized_fc.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
@@ -990,6 +991,11 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
   const ml_drift::GpuModelBuilder::Weights external_weights =
       CreateExternalWeights(weights, weights_desc, weights_ohwi, scale_zp_shape,
                             &scale_handle, zp_ptr);
+  if (auto metal_out = TryAddMetalDecodeQuantizedFullyConnected(
+          ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name);
+      metal_out.has_value()) {
+    return *metal_out;
+  }
   if (auto hoisted = TryAddHoistedQuantizedFullyConnected(
           ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name,
           scale_is_f32_in_f16);
@@ -2342,6 +2348,12 @@ absl::Status OpMixin<ProbeOperation, MlDriftMixinTag>::ToMlDrift(
   auto out = ctx.gpu_model_builder->Reshape(input, shape);
   ctx.graph_tensor_to_handle.insert({outputs[0], out});
   return CheckGpuOpOk(ctx, op);
+}
+
+absl::Status OpMixin<IdentityOperation, MlDriftMixinTag>::ToMlDrift(
+    const graph::Operation& op, MlDriftBuildContext& ctx) const {
+  return CreateUnaryElementwiseOp(ctx, op, ml_drift::OperationType::kCopy,
+                                  "identity");
 }
 
 absl::Status OpMixin<ResizeBilinearOperation, MlDriftMixinTag>::ToMlDrift(
