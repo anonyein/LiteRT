@@ -475,6 +475,27 @@ jobs:
       # ===============================================================================
 
 
+      - name: Fix LLVM repo_metadata patch for Bazel 7
+        run: |
+          python3 <<'PYEOF'
+          from pathlib import Path
+          import re
+
+          patch = Path('/tmp/tensorflow/third_party/xla/third_party/llvm/repo_metadata.patch')
+          content = patch.read_text()
+          # LLVM configure.bzl already guards repo_metadata with hasattr, and now
+          # uses reproducible=False. The old Windows-only adjustment no longer
+          # applies or is needed on Android. Keep the linux_uapi.bzl Bazel 7 guard.
+          content, count = re.subn(
+              r'^diff --git a/utils/bazel/configure\.bzl b/utils/bazel/configure\.bzl\n.*?(?=^diff --git |\Z)',
+              '', content, flags=re.MULTILINE | re.DOTALL,
+          )
+          if 'diff --git a/utils/bazel/linux_uapi.bzl b/utils/bazel/linux_uapi.bzl' not in content:
+              raise SystemExit('LLVM repo_metadata.patch layout changed; review Bazel 7 compatibility')
+          patch.write_text(content)
+          print(f'Removed {count} obsolete configure.bzl patch section; kept linux_uapi.bzl compatibility')
+          PYEOF
+
       # 彻底删除 org_tensorflow 中所有文件里的 -msse3 / -msse4.1 / -msse4.2 / -DWEBP_HAVE_SSE41，并精确对比修改前后相同行（含上下文）
       - name: Remove all SSE options from org_tensorflow with before/after context
         run: |
