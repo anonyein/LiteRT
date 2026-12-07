@@ -69,7 +69,13 @@ inline constexpr int32_t kLiteRtNvidiaQsaCacheInt8 = 3;
 //
 // INT8 caches (kLiteRtNvidiaQsaCacheInt8) are read where they are, a key or
 // a value times its scale as it is loaded, on the CUDA cores: the result is
-// that of FP32 caches holding those products, bit for bit.
+// that of FP32 caches holding those products, bit for bit. With `int8_tiled`
+// non-zero and values held as rows, steps of several rows instead run on the
+// tensor-core tile path above (unpacking INT8 values to 16-bit integers in
+// shared memory and folding `k_scale` into `scale` and `v_scale` into the
+// normalized output): `1` uses single-pass FP16 weights, and values `>= 2`
+// (or any non-zero value other than `1`) use high-precision online softmax
+// with split `(hi, lo)` weights and native BF16 tensor cores for BF16 queries.
 struct LiteRtNvidiaQsaAttentionParams {
   int32_t rows;
   int32_t q_heads;
@@ -86,6 +92,14 @@ struct LiteRtNvidiaQsaAttentionParams {
   // Of INT8 caches, both positive; other caches leave them 0.
   float k_scale;
   float v_scale;
+  // Mode for INT8 caches holding values as rows (multi-row tensor-core tile
+  // path, or enabling the single-row shared-memory INT8 attention row path):
+  //   0: CUDA-core FP32 path.
+  //   1: FP16 single-pass tensor-core tile path.
+  //   >= 2 (or != 0 && != 1): high-precision split-weight tensor-core tile
+  //       path (exact expf, exact chunk max, split weights, and native BF16
+  //       tensor cores when q_type == kLiteRtNvidiaQsaBFloat16).
+  int32_t int8_tiled;
 };
 
 extern "C" bool LiteRtNvidiaQsaAttentionSupports(
@@ -99,5 +113,16 @@ extern "C" cudaError_t LiteRtNvidiaLaunchQsaAttention(
     const void* v, const int32_t* topk, const void* mask,
     const LiteRtNvidiaQsaRows* row_model, void* out, void* workspace,
     cudaStream_t stream);
+
+// Overrides LITERT_NVIDIA_QSA_DECODE_FAST for tests: 0 disables the O(1)
+// single-row row-model visibility fast path, parallel list bitmap scan, and
+// vectorized INT8 cache loads; > 0 enables them; < 0 restores the environment
+// variable (default on).
+extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled);
+
+// Overrides LITERT_NVIDIA_QSA_INT8_DECODE_ROW for tests: 0 disables the
+// single-row INT8 cached attention kernel when int8_tiled != 0, > 0 enables it,
+// < 0 restores the environment variable (default on).
+extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_QSA_SPARSE_ATTENTION_H_

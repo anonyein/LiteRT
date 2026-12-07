@@ -28,8 +28,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,6 +55,61 @@
 #include "tflite/schema/schema_generated.h"
 
 namespace {
+
+// Sets or clears an environment variable for a scope and restores the prior
+// value on exit.
+class ScopedTestEnv {
+ public:
+  ScopedTestEnv(const char* name, const char* value) : name_(name) {
+    if (const char* current = std::getenv(name); current != nullptr) {
+      previous_ = current;
+    }
+    if (value == nullptr) {
+      unsetenv(name_.c_str());
+    } else {
+      setenv(name_.c_str(), value, 1);
+    }
+  }
+  ~ScopedTestEnv() {
+    if (previous_.has_value()) {
+      setenv(name_.c_str(), previous_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  ScopedTestEnv(const ScopedTestEnv&) = delete;
+  ScopedTestEnv& operator=(const ScopedTestEnv&) = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> previous_;
+};
+
+class DefaultTestEnvironment : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "bf16"));
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0"));
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "0"));
+#ifdef LITERT_NVIDIA_TEST_REAL_ROWS_OFF
+    envs_.push_back(std::make_unique<ScopedTestEnv>(
+        "LITERT_NVIDIA_GEMM_INT8_REAL_ROWS", "0"));
+#endif
+  }
+
+  void TearDown() override {
+    while (!envs_.empty()) envs_.pop_back();
+  }
+
+ private:
+  std::vector<std::unique_ptr<ScopedTestEnv>> envs_;
+};
+
+[[maybe_unused]] const ::testing::Environment* const kDefaultTestEnvironment =
+    ::testing::AddGlobalTestEnvironment(new DefaultTestEnvironment());
 
 // Packs signed INT4 values two per byte, low nibble first (TFLite layout).
 std::vector<uint8_t> PackInt4(const std::vector<int8_t>& values) {
@@ -633,7 +690,7 @@ TEST(TensorRtGraphBuilderTest, FewRowsRunOnTheBatchedGemv) {
   ASSERT_NE(context, nullptr);
   std::vector<float> activations(static_cast<size_t>(kM) * kK);
   for (size_t i = 0; i < activations.size(); ++i) {
-    activations[i] = 0.25f * static_cast<float>((i % 7) - 3) +
+    activations[i] = 0.25f * static_cast<float>(static_cast<int>(i % 7) - 3) +
                      0.125f * static_cast<float>(i / kK);
   }
   void* device_input = nullptr;
@@ -5870,6 +5927,235 @@ TEST(TensorRtGraphBuilderTest, SwigluCompositeAppliesItsActivation) {
   }
 }
 
+// A FULLY_CONNECTED of one activation row [1, 1, columns] over blockwise INT4
+// weights [rows, columns] without zero points, added to `graph`. The weights
+// report `block_size` and their FP16 scales have the shape `scales_dims`;
+// `packed` and `scales` hold the bytes of the two constants.
+LiteRtOpT& AddBlockwiseInt4FullyConnected(
+    LiteRtSubgraphT& graph, int32_t rows, int32_t columns, int32_t block_size,
+    const std::vector<int32_t>& scales_dims, const std::vector<uint8_t>& packed,
+    const std::vector<uint16_t>& scales) {
+  const auto tensor = [&](const char* name, LiteRtElementType type,
+                          const std::vector<int32_t>& dims) -> LiteRtTensorT& {
+    auto& value = graph.EmplaceTensor();
+    value.SetName(name);
+    value.SetType(MakeRankedTensorType(type, dims));
+    return value;
+  };
+  auto& input = tensor("input", kLiteRtElementTypeFloat32, {1, 1, columns});
+  graph.Inputs().push_back(&input);
+  auto& weight_scales =
+      tensor("weights_scales", kLiteRtElementTypeFloat16, scales_dims);
+  SetWeightsFromUnownedBuffer(
+      weight_scales.Weights(),
+      litert::BufferRef<uint8_t>(
+          reinterpret_cast<const uint8_t*>(scales.data()),
+          scales.size() * sizeof(uint16_t)));
+  auto& weights = tensor("weights", kLiteRtElementTypeInt4, {rows, columns});
+  SetWeightsFromUnownedBuffer(
+      weights.Weights(),
+      litert::BufferRef<uint8_t>(packed.data(), packed.size()));
+  weights.SetQarams(
+      MakeBlockWiseQuantization(&weight_scales, nullptr, block_size));
+  auto& output = tensor("output", kLiteRtElementTypeFloat32, {1, 1, rows});
+  graph.Outputs().push_back(&output);
+  auto& fc = graph.EmplaceOp();
+  fc.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+  tflite::FullyConnectedOptionsT fc_options;
+  fc_options.keep_num_dims = true;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(fc_options));
+  litert::internal::SetTflOptions(fc, std::move(options));
+  litert::internal::AttachInput(&input, fc);
+  litert::internal::AttachInput(&weights, fc);
+  litert::internal::AttachOutput(&output, fc);
+  return fc;
+}
+
+TEST(TensorRtGraphBuilderTest, Int4BlockFromBlockSizeOrScalesShape) {
+  // Blockwise INT4 weights [rows, columns] in blocks of 32 input dims state
+  // them as block_size 32, or as an N-D block_shape of [1, 32] with block_size
+  // left 0. A host that predates block_shape support reports the second form
+  // as block_size 0; one that reads block_shape reports 32 for it, and 0 for
+  // blocks over more than the last dimension. With 0 the block is the one the
+  // scales imply, and only scales of exactly [rows, columns / 32] imply it.
+  // The tensors here carry the block_size the plugin is to see, so the test
+  // holds on either host, and it only asks for the support decision (no engine
+  // is built), which takes no GPU.
+  constexpr int32_t kRows = 4;
+  constexpr int32_t kColumns = 64;
+  const std::vector<uint8_t> packed(static_cast<size_t>(kRows) * kColumns / 2,
+                                    0x21);
+  // The shapes of the scales of [1, 32] blocks, of the same scales without
+  // their rows, and of [2, 16] blocks, which are as many.
+  const std::vector<int32_t> row_blocks = {kRows, kColumns / 32};
+  const std::vector<int32_t> flat = {kRows * (kColumns / 32)};
+  const std::vector<int32_t> two_axis_blocks = {kRows / 2, kColumns / 16};
+  struct Case {
+    const char* name;
+    int32_t block_size;
+    std::vector<int32_t> scales_dims;
+    bool zero_points;
+    bool supported;
+  };
+  const Case cases[] = {
+      // The host states the block: rows * columns / 32 scales, as before.
+      {"stated", 32, row_blocks, false, true},
+      {"stated, flat scales", 32, flat, false, true},
+      // The shape of the scales implies it.
+      {"inferred", 0, row_blocks, false, true},
+      {"inferred, blocks over two axes", 0, two_axis_blocks, false, false},
+      {"inferred, flat scales", 0, flat, false, false},
+      {"inferred, zero points", 0, row_blocks, true, false},
+      // Blocks of another size have no kernel.
+      {"blocks of 16", 16, {kRows, kColumns / 16}, false, false},
+  };
+  const auto* compiler_context = LrtGetCompilerContext();
+  setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "cuda_gemv", 1);
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    size_t count = 1;
+    for (const int32_t dim : test_case.scales_dims) {
+      count *= dim;
+    }
+    const std::vector<uint16_t> scales(count, Fp16Bits(0.01f));
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto& fc = AddBlockwiseInt4FullyConnected(
+        graph, kRows, kColumns, test_case.block_size, test_case.scales_dims,
+        packed, scales);
+    if (test_case.zero_points) {
+      auto& zero_points = graph.EmplaceTensor();
+      zero_points.SetName("weights_zero_points");
+      zero_points.SetType(MakeRankedTensorType(kLiteRtElementTypeFloat16,
+                                               test_case.scales_dims));
+      SetWeightsFromUnownedBuffer(
+          zero_points.Weights(),
+          litert::BufferRef<uint8_t>(
+              reinterpret_cast<const uint8_t*>(scales.data()),
+              scales.size() * sizeof(uint16_t)));
+      auto& weights = fc.Input(1);
+      weights.SetQarams(
+          MakeBlockWiseQuantization(weights.Qparams().second.block_wise.scales,
+                                    &zero_points, test_case.block_size));
+    }
+    EXPECT_EQ(litert::nvidia::IsTensorRtOpSupported(
+                  litert::compiler::Op(compiler_context, &fc)),
+              test_case.supported);
+  }
+  setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0", 1);
+}
+
+TEST(TensorRtGraphBuilderTest, Int4BlockFromScalesShapeLowersLikeBlockSize32) {
+  // The same weights and scales [rows, columns / 32] with block_size 32 and
+  // with block_size 0 (Int4BlockFromBlockSizeOrScalesShape): both run on the
+  // CUDA GEMV plugin, match the FP32 reference of blocks of 32 input dims, and
+  // compute the same values bit for bit.
+  constexpr int32_t kRows = 4;
+  constexpr int32_t kColumns = 64;
+  constexpr int32_t kBlock = 32;
+  uint32_t state = 2026u;
+  const auto next = [&state] {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  std::vector<int8_t> values(static_cast<size_t>(kRows) * kColumns);
+  for (auto& value : values) {
+    value = static_cast<int8_t>(next() % 16) - 8;
+  }
+  const std::vector<uint8_t> packed = PackInt4(values);
+  // Every block has its own scale: reading another block's would show.
+  std::vector<uint16_t> scales(static_cast<size_t>(kRows) *
+                               (kColumns / kBlock));
+  for (size_t i = 0; i < scales.size(); ++i) {
+    scales[i] = Fp16Bits(0.01f * (1 + i));
+  }
+  // BF16-exact activations keep the reference error to output rounding.
+  std::vector<float> activations(kColumns);
+  for (auto& activation : activations) {
+    activation = 0.125f * (static_cast<int32_t>(next() % 33) - 16);
+  }
+  const auto* compiler_context = LrtGetCompilerContext();
+  const std::array<int32_t, 2> block_sizes = {kBlock, 0};
+  std::array<std::vector<float>, 2> results;
+  for (size_t c = 0; c < block_sizes.size(); ++c) {
+    SCOPED_TRACE(testing::Message() << "block_size=" << block_sizes[c]);
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    auto& fc = AddBlockwiseInt4FullyConnected(
+        graph, kRows, kColumns, block_sizes[c], {kRows, kColumns / kBlock},
+        packed, scales);
+    setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "cuda_gemv", 1);
+    const bool supported = litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(compiler_context, &fc));
+    auto built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(compiler_context, &graph));
+    setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0", 1);
+    ASSERT_TRUE(supported);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_EQ(built->input_names.size(), 1u);
+    ASSERT_EQ(built->output_names.size(), 1u);
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    ASSERT_NE(inspector, nullptr);
+    const std::string layers = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
+    EXPECT_NE(layers.find("cuda_subbyte_gemv_"), std::string::npos) << layers;
+
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+    std::vector<float>& actual = results[c];
+    actual.resize(kRows);
+    void* device_input = nullptr;
+    void* device_output = nullptr;
+    ASSERT_EQ(cudaMalloc(&device_input, activations.size() * sizeof(float)),
+              cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&device_output, actual.size() * sizeof(float)),
+              cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(device_input, activations.data(),
+                   activations.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_TRUE(
+        context->setTensorAddress(built->input_names[0].c_str(), device_input));
+    ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(),
+                                          device_output));
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(context->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(actual.data(), device_output,
+                         actual.size() * sizeof(float), cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    for (int32_t n = 0; n < kRows; ++n) {
+      float expected = 0.0f;
+      for (int32_t i = 0; i < kColumns; ++i) {
+        expected += activations[i] * values[n * kColumns + i] *
+                    Fp16ToFloat(scales[n * (kColumns / kBlock) + i / kBlock]);
+      }
+      EXPECT_NEAR(actual[n], expected, 0.02f * std::fabs(expected) + 1e-3f)
+          << "n=" << n;
+    }
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    EXPECT_EQ(cudaFree(device_output), cudaSuccess);
+    EXPECT_EQ(cudaFree(device_input), cudaSuccess);
+  }
+  // One lowering, whoever supplied the block.
+  ASSERT_EQ(results[1].size(), results[0].size());
+  for (size_t n = 0; n < results[0].size(); ++n) {
+    EXPECT_EQ(results[1][n], results[0][n]) << "n=" << n;
+  }
+}
+
 // The MoE layer block below with the moe op's `activation`: the residual
 // stream after it into `stream` (the same in both layouts).
 void RunMoeLayerBlock(const char* activation, std::vector<float>* stream) {
@@ -6317,4 +6603,1528 @@ TEST(TensorRtGraphBuilderTest, MoeLayerBlockWithSiluExperts) {
     differing += std::fabs(silu[i] - gelu[i]);
   }
   EXPECT_GT(differing, 1e-3);
+}
+
+namespace {
+
+struct LogitsMoeTestOptions {
+  int32_t rows = 1;
+  bool renormalize = true;
+  bool direct_logits_input = false;
+  bool extra_topk_consumer = false;
+  float softmax_beta = 1.0f;
+  bool disable_logits_switch = false;
+  bool disable_router_switch = false;
+};
+
+struct LogitsMoeRunResult {
+  std::string layers;
+  std::vector<float> moe_out;
+  std::vector<float> sibling_out;
+};
+
+void RunLogitsRoutedMoeGraph(const LogitsMoeTestOptions& opts,
+                             const std::vector<float>& input_x,
+                             const std::vector<float>& direct_logits,
+                             const std::vector<float>& expert_scales,
+                             LogitsMoeRunResult* out) {
+  constexpr int32_t kD = 128;
+  constexpr int32_t kHidden = 64;
+  constexpr int32_t kExperts = 256;
+  constexpr int32_t kTopK = 8;
+  constexpr int32_t kBlock = 32;
+  constexpr int32_t kSiblingRows = 128;
+  constexpr size_t kGranule = 4096;
+
+  enum Piece {
+    kExpertGateW = 0,
+    kExpertGateS,
+    kExpertUpW,
+    kExpertUpS,
+    kExpertDownW,
+    kExpertDownS,
+    kPieces,
+  };
+  const std::array<size_t, kPieces> sizes = {
+      static_cast<size_t>(kHidden) * kExperts * (kD / 2),
+      static_cast<size_t>(kHidden) * kExperts * (kD / kBlock) * sizeof(float),
+      static_cast<size_t>(kHidden) * kExperts * (kD / 2),
+      static_cast<size_t>(kHidden) * kExperts * (kD / kBlock) * sizeof(float),
+      static_cast<size_t>(kD) * kExperts * (kHidden / 2),
+      static_cast<size_t>(kD) * kExperts * (kHidden / kBlock) * sizeof(float),
+  };
+  std::array<size_t, kPieces> offsets{};
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < kPieces; ++i) {
+    offsets[i] = total_bytes;
+    total_bytes += (sizes[i] + kGranule - 1) / kGranule * kGranule;
+  }
+  std::vector<uint8_t> file_bytes(total_bytes, 0);
+  uint32_t rng = 0x51a7c3d1u;
+  auto next = [&]() {
+    rng = rng * 1664525u + 1013904223u;
+    return rng >> 8;
+  };
+  for (size_t p = 0; p < kPieces; ++p) {
+    uint8_t* dst = file_bytes.data() + offsets[p];
+    if (p % 2 == 0) {
+      for (size_t i = 0; i < sizes[p]; ++i) {
+        dst[i] = static_cast<uint8_t>(next());
+      }
+    } else {
+      for (size_t i = 0; i < sizes[p] / sizeof(float); ++i) {
+        const float scale = 0.01f + 0.004f * (next() % 5);
+        std::memcpy(dst + i * sizeof(float), &scale, sizeof(float));
+      }
+    }
+  }
+  std::string path = ::testing::TempDir() + "/moe_logits_model.XXXXXX";
+  const int fd = mkstemp(path.data());
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(write(fd, file_bytes.data(), file_bytes.size()),
+            static_cast<ssize_t>(file_bytes.size()));
+  auto* mapping = static_cast<const uint8_t*>(mmap(
+      nullptr, file_bytes.size(), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0));
+  close(fd);
+  ASSERT_NE(mapping, MAP_FAILED);
+
+  // Deterministic INT8 per-channel weights for sibling + router FCs.
+  std::vector<int8_t> sibling_w(static_cast<size_t>(kSiblingRows) * kD);
+  std::vector<float> sibling_s(kSiblingRows);
+  std::vector<int8_t> router_w(static_cast<size_t>(kExperts) * kD);
+  std::vector<float> router_s(kExperts);
+  for (int32_t r = 0; r < kSiblingRows; ++r) {
+    sibling_s[r] = 0.01f + 0.0005f * (r % 19);
+    for (int32_t c = 0; c < kD; ++c) {
+      sibling_w[static_cast<size_t>(r) * kD + c] =
+          static_cast<int8_t>(((r * 13 + c * 7 + 5) % 121) - 60);
+    }
+  }
+  for (int32_t e = 0; e < kExperts; ++e) {
+    router_s[e] = 0.015f + 0.0004f * (e % 23);
+    for (int32_t c = 0; c < kD; ++c) {
+      router_w[static_cast<size_t>(e) * kD + c] =
+          static_cast<int8_t>(((e * 29 + c * 11 + 3) % 125) - 62);
+    }
+  }
+
+  LiteRtModelT model;
+  auto& graph = model.EmplaceSubgraph();
+  const auto tensor = [&](const std::string& name, LiteRtElementType type,
+                          const std::vector<int32_t>& dims) -> LiteRtTensorT& {
+    auto& value = graph.EmplaceTensor();
+    value.SetName(name);
+    value.SetType(MakeRankedTensorType(type, dims));
+    return value;
+  };
+  const auto view = [&](const std::string& name, LiteRtElementType type,
+                        const std::vector<int32_t>& dims, size_t offset,
+                        size_t size) -> LiteRtTensorT& {
+    auto& value = tensor(name, type, dims);
+    SetWeightsFromUnownedBuffer(
+        value.Weights(), litert::BufferRef<uint8_t>(mapping + offset, size));
+    return value;
+  };
+  const auto constant = [&](const std::string& name, LiteRtElementType type,
+                            const std::vector<int32_t>& dims, const void* data,
+                            size_t size) -> LiteRtTensorT& {
+    auto& value = tensor(name, type, dims);
+    SetWeightsFromUnownedBuffer(
+        value.Weights(),
+        litert::BufferRef<uint8_t>(static_cast<const uint8_t*>(data), size));
+    return value;
+  };
+  const auto op =
+      [&](LiteRtOpCode code, std::initializer_list<LiteRtTensorT*> inputs,
+          std::initializer_list<LiteRtTensorT*> outputs) -> LiteRtOpT& {
+    auto& value = graph.EmplaceOp();
+    value.SetOpCode(code);
+    for (auto* input : inputs) litert::internal::AttachInput(input, value);
+    for (auto* output : outputs) litert::internal::AttachOutput(output, value);
+    return value;
+  };
+  const auto int8_fc = [&](LiteRtTensorT& in_t, const std::string& name,
+                           int32_t rows_out, const std::vector<int8_t>& w_data,
+                           const std::vector<float>& s_data) -> LiteRtTensorT& {
+    auto& w = constant(name + "_w", kLiteRtElementTypeInt8, {rows_out, kD},
+                       w_data.data(), w_data.size());
+    const std::vector<int64_t> zps(rows_out, 0);
+    w.SetQarams(
+        MakePerChannelQuantization(s_data, zps, /*quantized_dim=*/0, w));
+    auto& y = tensor(name + "_y", kLiteRtElementTypeFloat32,
+                     {1, opts.rows, rows_out});
+    auto& fc = op(kLiteRtOpCodeTflFullyConnected, {&in_t, &w}, {&y});
+    tflite::FullyConnectedOptionsT fc_options;
+    fc_options.keep_num_dims = true;
+    tflite::BuiltinOptionsUnion u;
+    u.Set(std::move(fc_options));
+    litert::internal::SetTflOptions(fc, std::move(u));
+    return y;
+  };
+
+  auto& x = tensor("x", kLiteRtElementTypeFloat32, {1, opts.rows, kD});
+  graph.Inputs().push_back(&x);
+  LiteRtTensorT* sibling_out = nullptr;
+  LiteRtTensorT* logits_t = nullptr;
+  if (opts.direct_logits_input) {
+    logits_t = &tensor("logits_in", kLiteRtElementTypeFloat32,
+                       {1, opts.rows, kExperts});
+    graph.Inputs().push_back(logits_t);
+  } else {
+    sibling_out = &int8_fc(x, "sibling", kSiblingRows, sibling_w, sibling_s);
+    logits_t = &int8_fc(x, "router", kExperts, router_w, router_s);
+  }
+
+  auto& probs =
+      tensor("probs", kLiteRtElementTypeFloat32, {1, opts.rows, kExperts});
+  auto& sm = op(kLiteRtOpCodeTflSoftmax, {logits_t}, {&probs});
+  tflite::SoftmaxOptionsT sm_options;
+  sm_options.beta = opts.softmax_beta;
+  tflite::BuiltinOptionsUnion sm_u;
+  sm_u.Set(std::move(sm_options));
+  litert::internal::SetTflOptions(sm, std::move(sm_u));
+
+  const int32_t k_val = kTopK;
+  const int32_t sum_axis = 2;
+  auto& k_t = constant("k", kLiteRtElementTypeInt32, {}, &k_val, sizeof(k_val));
+  auto& top_values =
+      tensor("top_values", kLiteRtElementTypeFloat32, {1, opts.rows, kTopK});
+  auto& top_indices =
+      tensor("top_indices", kLiteRtElementTypeInt32, {1, opts.rows, kTopK});
+  auto& topk =
+      op(kLiteRtOpCodeTflTopkV2, {&probs, &k_t}, {&top_values, &top_indices});
+  tflite::BuiltinOptionsUnion topk_u;
+  topk_u.Set(tflite::TopKV2OptionsT{});
+  litert::internal::SetTflOptions(topk, std::move(topk_u));
+
+  LiteRtTensorT* top_weights = &top_values;
+  if (opts.renormalize) {
+    auto& axis_t = constant("axis", kLiteRtElementTypeInt32, {1}, &sum_axis,
+                            sizeof(sum_axis));
+    auto& total = tensor("total", kLiteRtElementTypeFloat32, {1, opts.rows, 1});
+    auto& sum = op(kLiteRtOpCodeTflSum, {&top_values, &axis_t}, {&total});
+    tflite::ReducerOptionsT sum_options;
+    sum_options.keep_dims = true;
+    tflite::BuiltinOptionsUnion sum_u;
+    sum_u.Set(std::move(sum_options));
+    litert::internal::SetTflOptions(sum, std::move(sum_u));
+    top_weights = &tensor("top_weights", kLiteRtElementTypeFloat32,
+                          {1, opts.rows, kTopK});
+    auto& div = op(kLiteRtOpCodeTflDiv, {&top_values, &total}, {top_weights});
+    tflite::BuiltinOptionsUnion div_u;
+    div_u.Set(tflite::DivOptionsT{});
+    litert::internal::SetTflOptions(div, std::move(div_u));
+  }
+
+  auto expert_piece =
+      [&](const std::string& name, Piece piece, int32_t rows_w,
+          int32_t cols_w) -> std::pair<LiteRtTensorT*, LiteRtTensorT*> {
+    auto& w = view(name, kLiteRtElementTypeInt4, {rows_w, kExperts, 1, cols_w},
+                   offsets[piece], sizes[piece]);
+    auto& s = view(name + "_s", kLiteRtElementTypeFloat32,
+                   {rows_w, kExperts, 1, cols_w / kBlock}, offsets[piece + 1],
+                   sizes[piece + 1]);
+    return {&w, &s};
+  };
+  const auto eg = expert_piece("eg", kExpertGateW, kHidden, kD);
+  const auto eu = expert_piece("eu", kExpertUpW, kHidden, kD);
+  const auto ed = expert_piece("ed", kExpertDownW, kD, kHidden);
+  auto& es =
+      constant("es", kLiteRtElementTypeFloat32, {1, 1, 1, kExperts},
+               expert_scales.data(), expert_scales.size() * sizeof(float));
+  auto& moe_out =
+      tensor("moe_out", kLiteRtElementTypeFloat32, {1, opts.rows, kD});
+  auto& moe = op(kLiteRtOpCodeTflCustom,
+                 {&x, top_weights, &top_indices, eg.first, eg.second, eu.first,
+                  eu.second, ed.first, ed.second, &es},
+                 {&moe_out});
+  moe.SetCustomCode("moe");
+  flexbuffers::Builder moe_opts;
+  const auto map = moe_opts.StartMap();
+  moe_opts.String("activation", "silu");
+  moe_opts.Int("hidden_dim", kHidden);
+  moe_opts.Int("model_dim", kD);
+  moe_opts.Int("num_active_experts", kTopK);
+  moe_opts.Int("num_experts", kExperts);
+  moe_opts.String("weight_type", "int4");
+  moe_opts.EndMap(map);
+  moe_opts.Finish();
+  moe.SetCustomOptions(moe_opts.GetBuffer().data(),
+                       moe_opts.GetBuffer().size());
+
+  graph.Outputs().push_back(&moe_out);
+  if (sibling_out != nullptr) graph.Outputs().push_back(sibling_out);
+  if (opts.extra_topk_consumer) graph.Outputs().push_back(&top_values);
+
+  auto store = litert::nvidia::TensorRtWeightStoreBuilder::Create(
+      path, kGranule, /*segment_bytes=*/kGranule);
+  ASSERT_TRUE(store.HasValue()) << store.Error().Message();
+
+  setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "cuda_gemv", 1);
+  if (opts.disable_logits_switch) {
+    setenv("LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING", "0", 1);
+  } else {
+    unsetenv("LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING");
+  }
+  if (opts.disable_router_switch) {
+    setenv("LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER", "0", 1);
+  } else {
+    unsetenv("LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER");
+  }
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph), {},
+      store->get());
+  unsetenv("LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING");
+  unsetenv("LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER");
+  setenv("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS", "0", 1);
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+  litert::nvidia::SetMoeArenaLoadingEnabled(true);
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(runtime->deserializeCudaEngine(
+      built->engine.data(), built->engine.size()));
+  ASSERT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+      engine->createEngineInspector());
+  ASSERT_NE(inspector, nullptr);
+  out->layers =
+      inspector->getEngineInformation(nvinfer1::LayerInformationFormat::kJSON);
+
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+
+  void* d_x = nullptr;
+  void* d_logits = nullptr;
+  void* d_moe = nullptr;
+  void* d_sib = nullptr;
+  void* d_extra = nullptr;
+  const size_t x_bytes = input_x.size() * sizeof(float);
+  ASSERT_EQ(cudaMalloc(&d_x, x_bytes), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_x, input_x.data(), x_bytes, cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress(built->input_names[0].c_str(), d_x));
+  if (opts.direct_logits_input) {
+    const size_t l_bytes = direct_logits.size() * sizeof(float);
+    ASSERT_EQ(cudaMalloc(&d_logits, l_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_logits, direct_logits.data(), l_bytes,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(
+        context->setTensorAddress(built->input_names[1].c_str(), d_logits));
+  }
+  ASSERT_EQ(cudaMalloc(&d_moe, x_bytes), cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(), d_moe));
+  size_t out_idx = 1;
+  const size_t sib_bytes =
+      static_cast<size_t>(opts.rows) * kSiblingRows * sizeof(float);
+  if (sibling_out != nullptr) {
+    ASSERT_EQ(cudaMalloc(&d_sib, sib_bytes), cudaSuccess);
+    ASSERT_TRUE(context->setTensorAddress(
+        built->output_names[out_idx++].c_str(), d_sib));
+  }
+  if (opts.extra_topk_consumer) {
+    ASSERT_EQ(cudaMalloc(&d_extra, static_cast<size_t>(opts.rows) * kTopK *
+                                       sizeof(float)),
+              cudaSuccess);
+    ASSERT_TRUE(context->setTensorAddress(
+        built->output_names[out_idx++].c_str(), d_extra));
+  }
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  ASSERT_TRUE(context->enqueueV3(stream));
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  out->moe_out.resize(input_x.size());
+  ASSERT_EQ(
+      cudaMemcpy(out->moe_out.data(), d_moe, x_bytes, cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  if (sibling_out != nullptr) {
+    out->sibling_out.resize(static_cast<size_t>(opts.rows) * kSiblingRows);
+    ASSERT_EQ(cudaMemcpy(out->sibling_out.data(), d_sib, sib_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  if (d_extra != nullptr) EXPECT_EQ(cudaFree(d_extra), cudaSuccess);
+  if (d_sib != nullptr) EXPECT_EQ(cudaFree(d_sib), cudaSuccess);
+  EXPECT_EQ(cudaFree(d_moe), cudaSuccess);
+  if (d_logits != nullptr) EXPECT_EQ(cudaFree(d_logits), cudaSuccess);
+  EXPECT_EQ(cudaFree(d_x), cudaSuccess);
+  litert::nvidia::SetMoeArenaLoadingEnabled(false);
+  munmap(const_cast<uint8_t*>(mapping), file_bytes.size());
+  unlink(path.c_str());
+}
+
+}  // namespace
+
+TEST(TensorRtGraphBuilderTest,
+     MoeLogitsRoutedFusesGemvGroupAndMatchesSeparate) {
+  if (!litert::nvidia::TensorRtWeightHoldersSupported()) {
+    GTEST_SKIP() << "Needs the weight placeholders of TensorRT-RTX 1.7.";
+  }
+  constexpr int32_t kD = 128;
+  constexpr int32_t kExperts = 256;
+  std::vector<float> expert_scales(kExperts);
+  for (int32_t e = 0; e < kExperts; ++e) {
+    expert_scales[e] = 0.6f + 0.003f * e;
+  }
+
+  for (const int32_t rows : {1, 4, 128}) {
+    for (const bool renormalize : {true, false}) {
+      if (rows != 1 && !renormalize) continue;
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << rows << " renormalize=" << renormalize);
+      std::vector<float> input_x(static_cast<size_t>(rows) * kD);
+      for (size_t i = 0; i < input_x.size(); ++i) {
+        const int centered =
+            static_cast<int>((i * 19 + static_cast<size_t>(rows) * 5) % 23) -
+            11;
+        input_x[i] = 0.125f * static_cast<float>(centered);
+      }
+      LogitsMoeTestOptions on_opts;
+      on_opts.rows = rows;
+      on_opts.renormalize = renormalize;
+      LogitsMoeTestOptions off_opts = on_opts;
+      off_opts.disable_logits_switch = true;
+
+      LogitsMoeRunResult on_res, off_res;
+      ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(on_opts, input_x, {},
+                                                      expert_scales, &on_res));
+      ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(off_opts, input_x, {},
+                                                      expert_scales, &off_res));
+
+      EXPECT_NE(on_res.layers.find("cuda_moe_"), std::string::npos)
+          << on_res.layers;
+      if (rows <= 8) {
+        EXPECT_NE(on_res.layers.find("cuda_subbyte_gemv_group_"),
+                  std::string::npos)
+            << on_res.layers;
+        EXPECT_EQ(on_res.layers.find("Topk"), std::string::npos)
+            << on_res.layers;
+        EXPECT_EQ(on_res.layers.find("MaxrSubExpSumDiv"), std::string::npos)
+            << on_res.layers;
+        EXPECT_EQ(on_res.layers.find("CastCastSumCastDivCast"),
+                  std::string::npos)
+            << on_res.layers;
+      }
+      // Sibling FC slice is unchanged and stays finite with non-trivial energy.
+      EXPECT_EQ(on_res.sibling_out, off_res.sibling_out);
+      double sibling_energy = 0.0;
+      for (size_t i = 0; i < on_res.sibling_out.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(on_res.sibling_out[i])) << i;
+        sibling_energy += std::fabs(on_res.sibling_out[i]);
+      }
+      EXPECT_GT(sibling_energy, 1e-2);
+      EXPECT_LT(sibling_energy, 1e6 * rows);
+      ASSERT_EQ(on_res.moe_out.size(), off_res.moe_out.size());
+      double energy = 0.0;
+      for (size_t i = 0; i < on_res.moe_out.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(on_res.moe_out[i])) << i;
+        energy += std::fabs(on_res.moe_out[i]);
+        EXPECT_NEAR(on_res.moe_out[i], off_res.moe_out[i],
+                    2e-2f * (1.0f + std::fabs(off_res.moe_out[i])))
+            << "index " << i;
+      }
+      EXPECT_GT(energy, 1e-2);
+      EXPECT_LT(energy, 1e6 * rows);
+    }
+  }
+
+  // Negative tests: router switch off, extra topk consumer, non-1.0 beta.
+  std::vector<float> input_x(kD, 0.25f);
+  for (int neg = 0; neg < 3; ++neg) {
+    LogitsMoeTestOptions opts;
+    opts.rows = 1;
+    if (neg == 0) opts.disable_router_switch = true;
+    if (neg == 1) opts.extra_topk_consumer = true;
+    if (neg == 2) opts.softmax_beta = 2.0f;
+    LogitsMoeRunResult res;
+    ASSERT_NO_FATAL_FAILURE(
+        RunLogitsRoutedMoeGraph(opts, input_x, {}, expert_scales, &res));
+    EXPECT_NE(res.layers.find("cuda_moe_"), std::string::npos);
+    EXPECT_NE(res.layers.find("Topk"), std::string::npos)
+        << "neg=" << neg << " layers=" << res.layers;
+  }
+}
+
+// Verifies TensorRT's ITopKLayer tie-breaking order on equal BF16 softmax
+// probabilities matches RouteRow (lower index first), and checks that our
+// logits-routed MoE plugin agrees with standalone TensorRT routing on ties.
+TEST(TensorRtGraphBuilderTest, MoeLogitsRoutedMatchesTensorRtTopKTieOrder) {
+  if (!litert::nvidia::TensorRtWeightHoldersSupported()) {
+    GTEST_SKIP() << "Needs the weight placeholders of TensorRT-RTX 1.7.";
+  }
+  constexpr int32_t kD = 128;
+  constexpr int32_t kExperts = 256;
+  constexpr int32_t kTopK = 8;
+
+  // Craft BF16 logits with exact ties (experts 30..33 at 2.0f) and a near-tie
+  // pair (expert 10 = 0x3d88, expert 20 = 0x3d89) that rounds to the same BF16
+  // softmax probability (0x3a03) behind 7 dominant experts (0..6).
+  auto from_bf16 = [](uint16_t h) -> float {
+    uint32_t bits = static_cast<uint32_t>(h) << 16;
+    float v = 0.0f;
+    std::memcpy(&v, &bits, 4);
+    return v;
+  };
+  std::vector<float> tied_logits(kExperts, -10.0f);
+  for (int e = 0; e < 7; ++e) tied_logits[e] = 6.0f - 0.1f * e;
+  tied_logits[10] = from_bf16(0x3d88u);
+  tied_logits[20] = from_bf16(0x3d89u);
+
+  // 1. Directly run TensorRT's addSoftMax -> addCast(kFLOAT) -> addTopK on
+  //    exact-tie and BF16-rounded-tie inputs to verify TopK tie order on GPU.
+  {
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IBuilder> builder(
+        nvinfer1::createInferBuilder(logger));
+    ASSERT_NE(builder, nullptr);
+    std::unique_ptr<nvinfer1::INetworkDefinition> network(
+        builder->createNetworkV2(
+            1U << static_cast<uint32_t>(
+                nvinfer1::NetworkDefinitionCreationFlag::kSTRONGLY_TYPED)));
+    ASSERT_NE(network, nullptr);
+    auto* in_t = network->addInput("logits", nvinfer1::DataType::kFLOAT,
+                                   nvinfer1::Dims3{1, 1, kExperts});
+    auto* to_bf16 = network->addCast(*in_t, nvinfer1::DataType::kBF16);
+    auto* sm = network->addSoftMax(*to_bf16->getOutput(0));
+    sm->setAxes(1U << 2);
+    auto* to_f32 =
+        network->addCast(*sm->getOutput(0), nvinfer1::DataType::kFLOAT);
+    auto* topk = network->addTopK(
+        *to_f32->getOutput(0), nvinfer1::TopKOperation::kMAX, kTopK, 1U << 2);
+    topk->getOutput(0)->setName("vals");
+    topk->getOutput(1)->setName("idx");
+    network->markOutput(*topk->getOutput(0));
+    network->markOutput(*topk->getOutput(1));
+    std::unique_ptr<nvinfer1::IBuilderConfig> cfg(
+        builder->createBuilderConfig());
+    std::unique_ptr<nvinfer1::IHostMemory> plan(
+        builder->buildSerializedNetwork(*network, *cfg));
+    ASSERT_NE(plan, nullptr);
+    std::unique_ptr<nvinfer1::IRuntime> rt(
+        nvinfer1::createInferRuntime(logger));
+    std::unique_ptr<nvinfer1::ICudaEngine> eng(
+        rt->deserializeCudaEngine(plan->data(), plan->size()));
+    ASSERT_NE(eng, nullptr);
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        eng->createExecutionContext());
+    ASSERT_NE(ctx, nullptr);
+
+    void *d_in = nullptr, *d_vals = nullptr, *d_idx = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_in, kExperts * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_vals, kTopK * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_idx, kTopK * sizeof(int32_t)), cudaSuccess);
+    ASSERT_TRUE(ctx->setTensorAddress("logits", d_in));
+    ASSERT_TRUE(ctx->setTensorAddress("vals", d_vals));
+    ASSERT_TRUE(ctx->setTensorAddress("idx", d_idx));
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+    // Check BF16-rounded near-tie: expert 10 must beat expert 20.
+    ASSERT_EQ(cudaMemcpy(d_in, tied_logits.data(), kExperts * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(ctx->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<int32_t> got_idx(kTopK);
+    ASSERT_EQ(cudaMemcpy(got_idx.data(), d_idx, kTopK * sizeof(int32_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(got_idx[7], 10);
+
+    // Check exact equal-logit ties (experts 30, 31, 32, 33, 34, 35, 36, 37,
+    // 38, 39 all equal -> must select 30..37 in ascending index order).
+    std::vector<float> exact_ties(kExperts, -10.0f);
+    for (int e = 30; e < 40; ++e) exact_ties[e] = 2.0f;
+    ASSERT_EQ(cudaMemcpy(d_in, exact_ties.data(), kExperts * sizeof(float),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_TRUE(ctx->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(got_idx.data(), d_idx, kTopK * sizeof(int32_t),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    for (int j = 0; j < kTopK; ++j) {
+      EXPECT_EQ(got_idx[j], 30 + j) << "tie slot " << j;
+    }
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_idx), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_vals), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_in), cudaSuccess);
+  }
+
+  // 2. Compare logits-routed MoE plugin vs standalone TensorRT routing on the
+  //    same BF16-tie logits with strongly distinct scales on experts 10 vs 20.
+  std::vector<float> input_x(kD);
+  for (int i = 0; i < kD; ++i) input_x[i] = 0.2f * ((i % 7) - 3);
+  std::vector<float> expert_scales(kExperts, 1.0f);
+  expert_scales[10] = 6.0f;
+  expert_scales[20] = -6.0f;
+
+  LogitsMoeTestOptions on_opts;
+  on_opts.rows = 1;
+  on_opts.direct_logits_input = true;
+  LogitsMoeTestOptions off_opts = on_opts;
+  off_opts.disable_logits_switch = true;
+
+  LogitsMoeRunResult on_res, off_res;
+  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(on_opts, input_x, tied_logits,
+                                                  expert_scales, &on_res));
+  ASSERT_NO_FATAL_FAILURE(RunLogitsRoutedMoeGraph(
+      off_opts, input_x, tied_logits, expert_scales, &off_res));
+  EXPECT_EQ(on_res.layers.find("Topk"), std::string::npos) << on_res.layers;
+  ASSERT_EQ(on_res.moe_out.size(), off_res.moe_out.size());
+  double energy = 0.0;
+  for (size_t i = 0; i < on_res.moe_out.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(on_res.moe_out[i])) << i;
+    energy += std::fabs(on_res.moe_out[i]);
+    EXPECT_NEAR(on_res.moe_out[i], off_res.moe_out[i],
+                2e-2f * (1.0f + std::fabs(off_res.moe_out[i])))
+        << "index " << i;
+  }
+  EXPECT_GT(energy, 1e-2);
+  EXPECT_LT(energy, 1e6);
+}
+
+TEST(TensorRtGraphBuilderTest,
+     LocalKvFastWriteFusesFp16KvAndInPlaceRingUpdate) {
+  struct ScopedEnv {
+    explicit ScopedEnv(const char* name, const char* value) : name_(name) {
+      if (const char* prev = std::getenv(name_)) {
+        had_prev_ = true;
+        prev_ = prev;
+      }
+      if (value == nullptr) {
+        unsetenv(name_);
+      } else {
+        setenv(name_, value, 1);
+      }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+    ~ScopedEnv() {
+      if (had_prev_) {
+        setenv(name_, prev_.c_str(), 1);
+      } else {
+        unsetenv(name_);
+      }
+    }
+    const char* name_;
+    bool had_prev_ = false;
+    std::string prev_;
+  };
+
+  struct RunOutput {
+    std::string k_out_name;
+    std::string v_out_name;
+    std::string aliased_k;
+    std::string aliased_v;
+    std::string layers;
+    std::vector<std::vector<uint16_t>> k_steps;
+    std::vector<std::vector<uint16_t>> v_steps;
+    std::vector<std::vector<uint16_t>> ctx_steps;
+    std::vector<std::vector<float>> tap_steps;
+  };
+
+  constexpr int kHeads = 16;
+  constexpr int kKvHeads = 8;
+  constexpr int kDepth = 256;
+  constexpr int kSeq = 1024;
+  constexpr int kWidth = (kHeads + 2 * kKvHeads) * kDepth;
+
+  const auto run_case = [&](int tokens, bool dual_consumer,
+                            bool fast_write) -> RunOutput {
+    RunOutput out;
+    ScopedEnv fp16_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "1");
+    ScopedEnv fast_write_env("LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
+                             fast_write ? nullptr : "0");
+
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    const auto make_tensor = [&](const char* name, LiteRtElementType type,
+                                 std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& tensor = graph.EmplaceTensor();
+      tensor.SetType(MakeRankedTensorType(type, std::move(dims)));
+      tensor.SetName(name);
+      return tensor;
+    };
+    const auto add_input = [&](const char* name, LiteRtElementType type,
+                               std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& tensor = make_tensor(name, type, std::move(dims));
+      graph.Inputs().push_back(&tensor);
+      return tensor;
+    };
+    const auto add_output = [&](const char* name, LiteRtElementType type,
+                                std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& tensor = make_tensor(name, type, std::move(dims));
+      graph.Outputs().push_back(&tensor);
+      return tensor;
+    };
+    const auto add_composite =
+        [&](const char* name, flexbuffers::Builder* attributes) -> LiteRtOpT& {
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeShloComposite);
+      tflite::StableHLOCompositeOptionsT comp;
+      comp.name = name;
+      if (attributes != nullptr) {
+        comp.composite_attributes = attributes->GetBuffer();
+      }
+      tflite::BuiltinOptions2Union options;
+      options.Set(std::move(comp));
+      litert::internal::SetTflOptions2(op, std::move(options));
+      return op;
+    };
+
+    auto& x = add_input("x", kLiteRtElementTypeBFloat16, {1, tokens, kWidth});
+    auto& position = add_input("position", kLiteRtElementTypeInt32, {tokens});
+    std::vector<float> q_scale_vals(kDepth), k_scale_vals(kDepth);
+    for (int d = 0; d < kDepth; ++d) {
+      q_scale_vals[d] = 0.9f + 0.01f * static_cast<float>(d % 13);
+      k_scale_vals[d] = (dual_consumer && (d == 0 || d == kDepth / 2))
+                            ? 0.0f
+                            : 1.1f + 0.02f * static_cast<float>(d % 11);
+    }
+    auto& q_scale = make_tensor("q_scale", kLiteRtElementTypeFloat32, {kDepth});
+    SetWeightsFromUnownedBuffer(
+        q_scale.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(q_scale_vals.data()),
+            q_scale_vals.size() * sizeof(float)));
+    auto& k_scale = make_tensor("k_scale", kLiteRtElementTypeFloat32, {kDepth});
+    SetWeightsFromUnownedBuffer(
+        k_scale.Weights(),
+        litert::BufferRef<uint8_t>(
+            reinterpret_cast<const uint8_t*>(k_scale_vals.data()),
+            k_scale_vals.size() * sizeof(float)));
+
+    const int k_cache_input_idx = static_cast<int>(graph.Inputs().size());
+    auto& k_cache = add_input("k_cache", kLiteRtElementTypeFloat16,
+                              {1, kKvHeads, kSeq, kDepth});
+    const int v_cache_input_idx = static_cast<int>(graph.Inputs().size());
+    auto& v_cache = add_input("v_cache", kLiteRtElementTypeFloat16,
+                              {1, kKvHeads, kDepth, kSeq});
+    auto& k_start = add_input("k_start", kLiteRtElementTypeInt32, {4});
+    auto& v_start = add_input("v_start", kLiteRtElementTypeInt32, {4});
+    auto& mask =
+        add_input("mask", kLiteRtElementTypeBool, {1, 1, tokens, kSeq});
+    auto& params = add_input("params", kLiteRtElementTypeInt32, {1, 1, 1, 7});
+
+    auto& q = make_tensor("q", kLiteRtElementTypeBFloat16,
+                          {1, kHeads, tokens, kDepth});
+    auto& k = make_tensor("k", kLiteRtElementTypeBFloat16,
+                          {1, kKvHeads, tokens, kDepth});
+    auto& v = make_tensor("v", kLiteRtElementTypeBFloat16,
+                          {1, kKvHeads, tokens, kDepth});
+    flexbuffers::Builder rope_attr;
+    const auto rope_map = rope_attr.StartMap();
+    rope_attr.Int("num_heads", kHeads);
+    rope_attr.Int("num_kv_heads", kKvHeads);
+    rope_attr.Int("head_dim", kDepth);
+    rope_attr.Bool("has_v_norm", !dual_consumer);
+    rope_attr.Float("epsilon", 1e-6f);
+    rope_attr.Float("min_timescale", 1.0f);
+    rope_attr.Float("max_timescale", 10000.0f);
+    rope_attr.Float("proportion", 1.0f);
+    rope_attr.EndMap(rope_map);
+    rope_attr.Finish();
+    auto& rope = add_composite("odml.qkv_norm_rope", &rope_attr);
+    for (LiteRtTensorT* t : {&x, &position, &q_scale, &k_scale}) {
+      litert::internal::AttachInput(t, rope);
+    }
+    for (LiteRtTensorT* t : {&q, &k, &v}) {
+      litert::internal::AttachOutput(t, rope);
+    }
+
+    auto& k_out = add_output("k_out", kLiteRtElementTypeFloat16,
+                             {1, kKvHeads, kSeq, kDepth});
+    auto& v_out = add_output("v_out", kLiteRtElementTypeFloat16,
+                             {1, kKvHeads, kDepth, kSeq});
+    auto& context_out = add_output("context", kLiteRtElementTypeFloat16,
+                                   {1, kHeads, tokens, kDepth});
+
+    flexbuffers::Builder cache_attr;
+    const auto cache_map = cache_attr.StartMap();
+    cache_attr.Bool("is_ring_buffer", true);
+    cache_attr.Int("cache_size", kSeq);
+    cache_attr.Int("head_size", kDepth);
+    cache_attr.EndMap(cache_map);
+    cache_attr.Finish();
+    auto& update = add_composite("odml.cache_update", &cache_attr);
+    for (LiteRtTensorT* t :
+         {&k, &v, &params, &k_cache, &v_cache, &k_start, &v_start}) {
+      litert::internal::AttachInput(t, update);
+    }
+    litert::internal::AttachOutput(&k_out, update);
+    litert::internal::AttachOutput(&v_out, update);
+
+    auto& sdpa = add_composite("odml.sdpa_transposed", nullptr);
+    for (LiteRtTensorT* t : {&q, &k_out, &v_out, &mask, &params}) {
+      litert::internal::AttachInput(t, sdpa);
+    }
+    litert::internal::AttachOutput(&context_out, sdpa);
+
+    LiteRtTensorT* tap_out = nullptr;
+    if (dual_consumer) {
+      tap_out = &add_output("kv_tap", kLiteRtElementTypeFloat32,
+                            {1, kKvHeads, tokens, kDepth});
+      auto& add = graph.EmplaceOp();
+      add.SetOpCode(kLiteRtOpCodeTflAdd);
+      tflite::BuiltinOptionsUnion add_opts;
+      add_opts.Set(tflite::AddOptionsT{});
+      litert::internal::SetTflOptions(add, std::move(add_opts));
+      litert::internal::AttachInput(&k, add);
+      litert::internal::AttachInput(&v, add);
+      litert::internal::AttachOutput(tap_out, add);
+    }
+
+    auto built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), &graph));
+    EXPECT_TRUE(built.HasValue()) << built.Error().Message();
+    if (!built.HasValue()) return out;
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> rt(
+        nvinfer1::createInferRuntime(logger));
+    EXPECT_NE(rt, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        rt->deserializeCudaEngine(built->engine.data(), built->engine.size()));
+    EXPECT_NE(engine, nullptr);
+    if (!engine) return out;
+
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    EXPECT_NE(inspector, nullptr);
+    out.layers = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kJSON);
+    out.k_out_name = built->output_names[0];
+    out.v_out_name = built->output_names[1];
+    if (const char* a = engine->getAliasedInputTensor(out.k_out_name.c_str())) {
+      out.aliased_k = a;
+    }
+    if (const char* a = engine->getAliasedInputTensor(out.v_out_name.c_str())) {
+      out.aliased_v = a;
+    }
+    if (tokens > 1 && fast_write) {
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(out.k_out_name),
+                k_cache_input_idx);
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(out.v_out_name),
+                v_cache_input_idx);
+      EXPECT_TRUE(litert::nvidia::IsTransposedValueCacheTensor(out.v_out_name));
+    }
+
+    std::unique_ptr<nvinfer1::IExecutionContext> ctx(
+        engine->createExecutionContext());
+    EXPECT_NE(ctx, nullptr);
+
+    const size_t x_count = static_cast<size_t>(tokens) * kWidth;
+    const size_t cache_count = static_cast<size_t>(kKvHeads) * kSeq * kDepth;
+    const size_t ctx_count = static_cast<size_t>(kHeads) * tokens * kDepth;
+    const size_t tap_count = static_cast<size_t>(kKvHeads) * tokens * kDepth;
+
+    std::vector<uint16_t> x_host(x_count);
+    for (size_t i = 0; i < x_count; ++i) {
+      x_host[i] =
+          FloatToBf16(static_cast<float>((i * 29 + 7) % 199) / 47.0f - 2.1f);
+    }
+    if (dual_consumer) {
+      // Encode BF16 0x3280 (~1.49e-8f) into V row 0 col 0: representable in
+      // BF16, rounds to 0.0f in FP16. Combined with k_scale[0] = 0.0f,
+      // kv_tap[0] stays nonzero iff QkvNormRope emitted BF16 instead of FP16.
+      const size_t v_base = static_cast<size_t>(kHeads + kKvHeads) * kDepth;
+      x_host[v_base] = 0x3280u;
+    }
+    std::vector<uint16_t> k_cache_init(cache_count), v_cache_init(cache_count);
+    for (size_t i = 0; i < cache_count; ++i) {
+      k_cache_init[i] = Fp16Bits(static_cast<float>((i % 97) - 48) * 0.02f);
+      v_cache_init[i] =
+          Fp16Bits(static_cast<float>(((i * 5) % 89) - 44) * 0.02f);
+    }
+
+    void *d_x = nullptr, *d_pos = nullptr, *d_kc = nullptr, *d_vc = nullptr;
+    void *d_ks = nullptr, *d_vs = nullptr, *d_mask = nullptr, *d_p = nullptr;
+    void *d_ctx = nullptr, *d_tap = nullptr;
+    EXPECT_EQ(cudaMalloc(&d_x, x_count * 2), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_pos, tokens * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_kc, cache_count * 2), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_vc, cache_count * 2), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_ks, 4 * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_vs, 4 * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_mask, static_cast<size_t>(tokens) * kSeq),
+              cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_p, 7 * sizeof(int32_t)), cudaSuccess);
+    EXPECT_EQ(cudaMalloc(&d_ctx, ctx_count * 2), cudaSuccess);
+    if (dual_consumer) {
+      EXPECT_EQ(cudaMalloc(&d_tap, tap_count * sizeof(float)), cudaSuccess);
+    }
+
+    EXPECT_EQ(
+        cudaMemcpy(d_x, x_host.data(), x_count * 2, cudaMemcpyHostToDevice),
+        cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(d_kc, k_cache_init.data(), cache_count * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(d_vc, v_cache_init.data(), cache_count * 2,
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[0].c_str(), d_x));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[1].c_str(), d_pos));
+    EXPECT_TRUE(ctx->setTensorAddress(
+        built->input_names[k_cache_input_idx].c_str(), d_kc));
+    EXPECT_TRUE(ctx->setTensorAddress(
+        built->input_names[v_cache_input_idx].c_str(), d_vc));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[4].c_str(), d_ks));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[5].c_str(), d_vs));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[6].c_str(), d_mask));
+    EXPECT_TRUE(ctx->setTensorAddress(built->input_names[7].c_str(), d_p));
+    EXPECT_TRUE(ctx->setTensorAddress(out.k_out_name.c_str(), d_kc));
+    EXPECT_TRUE(ctx->setTensorAddress(out.v_out_name.c_str(), d_vc));
+    EXPECT_TRUE(ctx->setTensorAddress(built->output_names[2].c_str(), d_ctx));
+    if (dual_consumer) {
+      EXPECT_TRUE(ctx->setTensorAddress(built->output_names[3].c_str(), d_tap));
+    }
+
+    cudaStream_t stream = nullptr;
+    EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    const std::vector<std::pair<int32_t, int32_t>> steps =
+        tokens == 1
+            ? std::vector<std::pair<int32_t, int32_t>>{{12, 1}, {400, 1}}
+            : std::vector<std::pair<int32_t, int32_t>>{{12, 5}, {2045, 2}};
+    for (const auto& [pos0, valid] : steps) {
+      std::vector<int32_t> pos_host(tokens);
+      for (int t = 0; t < tokens; ++t) pos_host[t] = pos0 + t;
+      const int slot0 = pos0 % kSeq;
+      const std::array<int32_t, 4> ks_host = {0, 0, slot0, 0};
+      const std::array<int32_t, 4> vs_host = {0, 0, 0, slot0};
+      const std::array<int32_t, 7> p_host = {pos0, kSeq, kSeq, valid, 0, 0, 0};
+      std::vector<uint8_t> mask_host(static_cast<size_t>(tokens) * kSeq, 1);
+      for (int t = 0; t < tokens; ++t) {
+        for (int later = t + 1; later < tokens; ++later) {
+          mask_host[static_cast<size_t>(t) * kSeq + ((pos0 + later) % kSeq)] =
+              0;
+        }
+      }
+      EXPECT_EQ(cudaMemcpy(d_pos, pos_host.data(), tokens * sizeof(int32_t),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_ks, ks_host.data(), 16, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_vs, vs_host.data(), 16, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_p, p_host.data(), 28, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(d_mask, mask_host.data(), mask_host.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      EXPECT_TRUE(ctx->enqueueV3(stream));
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+      std::vector<uint16_t> k_got(cache_count), v_got(cache_count),
+          ctx_got(ctx_count);
+      EXPECT_EQ(cudaMemcpy(k_got.data(), d_kc, cache_count * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(v_got.data(), d_vc, cache_count * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      EXPECT_EQ(cudaMemcpy(ctx_got.data(), d_ctx, ctx_count * 2,
+                           cudaMemcpyDeviceToHost),
+                cudaSuccess);
+      out.k_steps.push_back(std::move(k_got));
+      out.v_steps.push_back(std::move(v_got));
+      out.ctx_steps.push_back(std::move(ctx_got));
+      if (dual_consumer) {
+        std::vector<float> tap_got(tap_count);
+        EXPECT_EQ(cudaMemcpy(tap_got.data(), d_tap, tap_count * sizeof(float),
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        out.tap_steps.push_back(std::move(tap_got));
+      }
+    }
+
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    if (d_tap != nullptr) EXPECT_EQ(cudaFree(d_tap), cudaSuccess);
+    for (void* p : {d_ctx, d_p, d_mask, d_vs, d_ks, d_vc, d_kc, d_pos, d_x}) {
+      EXPECT_EQ(cudaFree(p), cudaSuccess);
+    }
+    return out;
+  };
+
+  // 1. Multi-token ring verify: fast write emits FP16 KV and in-place plugin.
+  const RunOutput verify_on = run_case(/*tokens=*/5, /*dual=*/false, true);
+  const RunOutput verify_off = run_case(/*tokens=*/5, /*dual=*/false, false);
+  EXPECT_NE(verify_on.layers.find("cache_update_in_place"), std::string::npos);
+  EXPECT_EQ(verify_off.layers.find("cache_update_in_place"), std::string::npos);
+  EXPECT_TRUE(verify_on.aliased_k.empty());
+  EXPECT_TRUE(verify_on.aliased_v.empty());
+  EXPECT_FALSE(verify_off.aliased_k.empty());
+  EXPECT_FALSE(verify_off.aliased_v.empty());
+  ASSERT_EQ(verify_on.ctx_steps.size(), 2u);
+  for (size_t s = 0; s < verify_on.ctx_steps.size(); ++s) {
+    EXPECT_EQ(verify_on.k_steps[s], verify_off.k_steps[s]);
+    EXPECT_EQ(verify_on.v_steps[s], verify_off.v_steps[s]);
+    EXPECT_EQ(verify_on.ctx_steps[s], verify_off.ctx_steps[s]);
+  }
+
+  // 2. Single-token ring decode: preserves native kLINEAR alias + parity.
+  const RunOutput decode_on = run_case(/*tokens=*/1, /*dual=*/false, true);
+  const RunOutput decode_off = run_case(/*tokens=*/1, /*dual=*/false, false);
+  EXPECT_EQ(decode_on.layers.find("cache_update_in_place"), std::string::npos);
+  EXPECT_FALSE(decode_on.aliased_k.empty());
+  EXPECT_FALSE(decode_on.aliased_v.empty());
+  ASSERT_EQ(decode_on.ctx_steps.size(), 2u);
+  for (size_t s = 0; s < decode_on.ctx_steps.size(); ++s) {
+    EXPECT_EQ(decode_on.k_steps[s], decode_off.k_steps[s]);
+    EXPECT_EQ(decode_on.v_steps[s], decode_off.v_steps[s]);
+    EXPECT_EQ(decode_on.ctx_steps[s], decode_off.ctx_steps[s]);
+  }
+
+  // 3. Dual consumer on K/V forces QkvNormRope back to BF16 KV.
+  const RunOutput dual_on = run_case(/*tokens=*/5, /*dual=*/true, true);
+  const RunOutput dual_off = run_case(/*tokens=*/5, /*dual=*/true, false);
+  EXPECT_NE(dual_on.layers.find("cache_update_in_place"), std::string::npos);
+  ASSERT_EQ(dual_on.tap_steps.size(), 2u);
+  EXPECT_GT(dual_on.tap_steps[0][0], 1e-8f);
+  for (size_t s = 0; s < dual_on.ctx_steps.size(); ++s) {
+    EXPECT_EQ(dual_on.k_steps[s], dual_off.k_steps[s]);
+    EXPECT_EQ(dual_on.v_steps[s], dual_off.v_steps[s]);
+    EXPECT_EQ(dual_on.ctx_steps[s], dual_off.ctx_steps[s]);
+    EXPECT_EQ(dual_on.tap_steps[s], dual_off.tap_steps[s]);
+  }
+}
+
+TEST(TensorRtGraphBuilderTest,
+     TransposedInt8ValueCachesRequireExclusiveSparseAttentionReaders) {
+  constexpr int kQueryHeads = 8;
+  constexpr int kKvHeads = 2;
+  constexpr int kDepth = 128;
+  constexpr int kCacheLen = 64;
+  constexpr int kTopk = 4;
+  constexpr float kKeyScale = 0.01f;
+  constexpr float kValueScale = 0.02f;
+
+  struct Case {
+    const char* name;
+    bool include_sparse_reader = true;
+    bool extra_output_reader = false;
+    bool extra_input_reader = false;
+    const char* env_name = nullptr;
+    const char* env_value = nullptr;
+    bool expect_transposed = false;
+    bool expect_in_place = true;
+  };
+  const std::vector<Case> cases = {
+      {"default_rows", true, false, false, nullptr, nullptr, true, true},
+      {"switch_off", true, false, false,
+       "LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS", "0", false, true},
+      {"native_layout", true, false, false,
+       "LITERT_NVIDIA_TENSORRT_VALUE_CACHE_LAYOUT", "native", false, true},
+      {"cache_write_off", true, false, false,
+       "LITERT_NVIDIA_TENSORRT_INT8_CACHE_WRITE", "0", false, false},
+      {"extra_output_reader", true, true, false, nullptr, nullptr, false, true},
+      {"extra_input_reader", true, false, true, nullptr, nullptr, false, false},
+      {"no_sparse_reader", false, false, false, nullptr, nullptr, false, true},
+  };
+
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    const auto add_tensor = [&](const char* name, LiteRtElementType type,
+                                std::vector<int32_t> dims,
+                                float scale = 0.0f) -> LiteRtTensorT& {
+      auto& t = graph.EmplaceTensor();
+      t.SetName(name);
+      t.SetType(MakeRankedTensorType(type, std::move(dims)));
+      if (scale != 0.0f) {
+        t.SetQarams(MakePerTensorQuantization(scale, 0));
+      }
+      return t;
+    };
+    const auto add_input = [&](const char* name, LiteRtElementType type,
+                               std::vector<int32_t> dims,
+                               float scale = 0.0f) -> LiteRtTensorT& {
+      auto& t = add_tensor(name, type, std::move(dims), scale);
+      graph.Inputs().push_back(&t);
+      return t;
+    };
+    const auto add_composite =
+        [&](const char* name,
+            const std::function<void(flexbuffers::Builder*)>& attrs,
+            std::vector<LiteRtTensorT*> inputs,
+            std::vector<LiteRtTensorT*> outputs) {
+          auto& op = graph.EmplaceOp();
+          op.SetOpCode(kLiteRtOpCodeShloComposite);
+          flexbuffers::Builder fb;
+          const auto map = fb.StartMap();
+          attrs(&fb);
+          fb.EndMap(map);
+          fb.Finish();
+          tflite::StableHLOCompositeOptionsT comp;
+          comp.name = name;
+          comp.composite_attributes = fb.GetBuffer();
+          tflite::BuiltinOptions2Union options;
+          options.Set(std::move(comp));
+          litert::internal::SetTflOptions2(op, std::move(options));
+          for (auto* in : inputs) litert::internal::AttachInput(in, op);
+          for (auto* out : outputs) litert::internal::AttachOutput(out, op);
+        };
+
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    const auto i8 = kLiteRtElementTypeInt8;
+    // Inputs: 0:q 1:k 2:v 3:params 4:k_cache 5:v_cache 6:k_start 7:v_start
+    //         [8:topk 9:mask when sparse reader present]
+    auto& q = add_input("q", f32, {1, kQueryHeads, 1, kDepth});
+    auto& k = add_input("k", f32, {1, kKvHeads, 1, kDepth});
+    auto& v = add_input("v", f32, {1, kKvHeads, 1, kDepth});
+    auto& params = add_input("param_tensor", i32, {1, 1, 1, 7});
+    auto& k_cache = add_input("kv_cache_k_0", i8,
+                              {1, kKvHeads, kCacheLen, kDepth}, kKeyScale);
+    auto& v_cache = add_input("kv_cache_v_0", i8,
+                              {1, kKvHeads, kDepth, kCacheLen}, kValueScale);
+    auto& k_start = add_input("k_start", i32, {4});
+    auto& v_start = add_input("v_start", i32, {4});
+
+    auto& k_out = add_tensor("kv_cache_k_0_out", i8,
+                             {1, kKvHeads, kCacheLen, kDepth}, kKeyScale);
+    auto& v_out = add_tensor("kv_cache_v_0_out", i8,
+                             {1, kKvHeads, kDepth, kCacheLen}, kValueScale);
+    add_composite("odml.cache_update",
+                  [&](flexbuffers::Builder* attributes) {
+                    attributes->Int("cache_size", kCacheLen);
+                    attributes->Int("head_size", kDepth);
+                    attributes->Int("kv_cache_batch_size", kKvHeads);
+                  },
+                  {&k, &v, &params, &k_cache, &v_cache, &k_start, &v_start},
+                  {&k_out, &v_out});
+    graph.Outputs().push_back(&k_out);
+    graph.Outputs().push_back(&v_out);
+
+    if (test_case.include_sparse_reader) {
+      auto& topk = add_input("topk", i32, {1, 1, kTopk});
+      auto& mask =
+          add_input("mask", kLiteRtElementTypeBool, {1, 1, 1, kCacheLen});
+      auto& attention =
+          add_tensor("attention", f32, {1, 1, kQueryHeads, kDepth});
+      add_composite("odml.sparse_sdpa_transposed",
+                    [&](flexbuffers::Builder* attributes) {
+                      attributes->Int("block_topk", kTopk);
+                      attributes->Int("compress_ratio", 4);
+                      attributes->Int("k_ts_idx", 2);
+                      attributes->Float("scale", 0.08838834764f);
+                      attributes->Int("v_ts_idx", 3);
+                    },
+                    {&q, &k_out, &v_out, &topk, &mask}, {&attention});
+      graph.Outputs().push_back(&attention);
+    } else {
+      // Keep q live when there is no sparse reader.
+      auto& q_abs = add_tensor("q_abs", f32, {1, kQueryHeads, 1, kDepth});
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflAbs);
+      litert::internal::AttachInput(&q, op);
+      litert::internal::AttachOutput(&q_abs, op);
+      graph.Outputs().push_back(&q_abs);
+    }
+    if (test_case.extra_output_reader) {
+      auto& extra =
+          add_tensor("v_out_abs", f32, {1, kKvHeads, kDepth, kCacheLen});
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflAbs);
+      litert::internal::AttachInput(&v_out, op);
+      litert::internal::AttachOutput(&extra, op);
+      graph.Outputs().push_back(&extra);
+    }
+    if (test_case.extra_input_reader) {
+      auto& extra =
+          add_tensor("v_in_abs", f32, {1, kKvHeads, kDepth, kCacheLen});
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflAbs);
+      litert::internal::AttachInput(&v_cache, op);
+      litert::internal::AttachOutput(&extra, op);
+      graph.Outputs().push_back(&extra);
+    }
+
+    const char* previous = test_case.env_name == nullptr
+                               ? nullptr
+                               : std::getenv(test_case.env_name);
+    const bool had_previous = previous != nullptr;
+    const std::string saved = had_previous ? previous : "";
+    if (test_case.env_name != nullptr) {
+      setenv(test_case.env_name, test_case.env_value, 1);
+    }
+    auto built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), &graph));
+    if (test_case.env_name != nullptr) {
+      if (had_previous) {
+        setenv(test_case.env_name, saved.c_str(), 1);
+      } else {
+        unsetenv(test_case.env_name);
+      }
+    }
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    EXPECT_EQ(
+        litert::nvidia::IsTransposedValueCacheTensor(built->input_names[5]),
+        test_case.expect_transposed)
+        << built->input_names[5];
+    EXPECT_EQ(
+        litert::nvidia::IsTransposedValueCacheTensor(built->output_names[1]),
+        test_case.expect_transposed)
+        << built->output_names[1];
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[1]),
+              test_case.expect_in_place ? 5 : -1)
+        << built->output_names[1];
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    const nvinfer1::Dims v_in_dims =
+        engine->getTensorShape(built->input_names[5].c_str());
+    ASSERT_EQ(v_in_dims.nbDims, 4);
+    EXPECT_EQ(v_in_dims.d[2], test_case.expect_transposed ? kCacheLen : kDepth);
+    EXPECT_EQ(v_in_dims.d[3], test_case.expect_transposed ? kDepth : kCacheLen);
+    const nvinfer1::Dims v_out_dims =
+        engine->getTensorShape(built->output_names[1].c_str());
+    ASSERT_EQ(v_out_dims.nbDims, 4);
+    EXPECT_EQ(v_out_dims.d[2],
+              test_case.expect_transposed ? kCacheLen : kDepth);
+    EXPECT_EQ(v_out_dims.d[3],
+              test_case.expect_transposed ? kDepth : kCacheLen);
+  }
+}
+
+namespace {
+
+std::string EngineLayers(const litert::nvidia::TensorRtBuildResult& built) {
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  if (!runtime) return "";
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(built.engine.data(), built.engine.size()));
+  if (!engine) return "";
+  std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+      engine->createEngineInspector());
+  if (!inspector) return "";
+  return inspector->getEngineInformation(
+      nvinfer1::LayerInformationFormat::kONELINE);
+}
+
+std::vector<std::vector<float>> RunEngineFloatOutputs(
+    const litert::nvidia::TensorRtBuildResult& built,
+    const std::vector<float>& input_values,
+    const std::vector<size_t>& output_counts) {
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  EXPECT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(built.engine.data(), built.engine.size()));
+  EXPECT_NE(engine, nullptr);
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  EXPECT_NE(context, nullptr);
+  void* d_in = nullptr;
+  EXPECT_EQ(cudaMalloc(&d_in, input_values.size() * sizeof(float)),
+            cudaSuccess);
+  EXPECT_EQ(
+      cudaMemcpy(d_in, input_values.data(), input_values.size() * sizeof(float),
+                 cudaMemcpyHostToDevice),
+      cudaSuccess);
+  EXPECT_TRUE(context->setTensorAddress(built.input_names[0].c_str(), d_in));
+  std::vector<void*> d_outs(output_counts.size(), nullptr);
+  for (size_t i = 0; i < output_counts.size(); ++i) {
+    EXPECT_EQ(cudaMalloc(&d_outs[i], output_counts[i] * sizeof(float)),
+              cudaSuccess);
+    EXPECT_TRUE(
+        context->setTensorAddress(built.output_names[i].c_str(), d_outs[i]));
+  }
+  cudaStream_t stream = nullptr;
+  EXPECT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  EXPECT_TRUE(context->enqueueV3(stream));
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<std::vector<float>> results(output_counts.size());
+  for (size_t i = 0; i < output_counts.size(); ++i) {
+    results[i].resize(output_counts[i]);
+    EXPECT_EQ(
+        cudaMemcpy(results[i].data(), d_outs[i],
+                   output_counts[i] * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(cudaFree(d_outs[i]), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  EXPECT_EQ(cudaFree(d_in), cudaSuccess);
+  return results;
+}
+
+}  // namespace
+
+TEST(TensorRtGraphBuilderTest,
+     Int8PerChannelManyRowsUsesCudaGemmAndSharesWeights) {
+  ScopedTestEnv gemv_env("LITERT_NVIDIA_TENSORRT_PREDEQUANTIZE_FC_WEIGHTS",
+                         "cuda_gemv");
+  constexpr int32_t kRows = 1024;
+  constexpr int32_t kIn = 256;
+  // Wide enough to fill any device without a weight store.
+  constexpr int32_t kOutA = 3072;
+  constexpr int32_t kOutB = 1024;
+  constexpr int32_t kOutSingle = 4096;
+
+  auto fill_int8 = [](size_t count, uint32_t seed) {
+    std::vector<int8_t> values(count);
+    uint32_t state = seed;
+    for (auto& v : values) {
+      state = state * 1664525u + 1013904223u;
+      v = static_cast<int8_t>(state >> 24);
+    }
+    return values;
+  };
+  auto fill_scales = [](int32_t count, float base) {
+    std::vector<float> scales(count);
+    for (int32_t i = 0; i < count; ++i) {
+      scales[i] = base * (1.0f + 0.125f * static_cast<float>(i % 7));
+    }
+    return scales;
+  };
+
+  const auto w_a = fill_int8(static_cast<size_t>(kOutA) * kIn, 101u);
+  const auto w_b = fill_int8(static_cast<size_t>(kOutB) * kIn, 202u);
+  const auto w_single = fill_int8(static_cast<size_t>(kOutSingle) * kIn, 303u);
+  const auto s_a = fill_scales(kOutA, 0.0009765625f);
+  const auto s_b = fill_scales(kOutB, 0.00146484375f);
+  const auto s_single = fill_scales(kOutSingle, 0.000732421875f);
+
+  std::vector<float> x_vals(static_cast<size_t>(kRows) * kIn);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = 0.0625f * static_cast<float>(static_cast<int>(i % 23) - 11);
+  }
+
+  auto build_model = [&](int32_t rows, int32_t out_a, int32_t out_b,
+                         int32_t out_single, const uint8_t* ptr_a,
+                         const uint8_t* ptr_b, const uint8_t* ptr_single,
+                         const std::vector<float>& sa,
+                         const std::vector<float>& sb,
+                         const std::vector<float>& ss) {
+    LiteRtModelT model;
+    auto& graph = model.EmplaceSubgraph();
+    const auto add_tensor = [&](const char* name, LiteRtElementType type,
+                                std::vector<int32_t> dims) -> LiteRtTensorT& {
+      auto& t = graph.EmplaceTensor();
+      t.SetName(name);
+      t.SetType(MakeRankedTensorType(type, std::move(dims)));
+      return t;
+    };
+    const auto add_int8 =
+        [&](const char* name, int32_t out_ch, const uint8_t* ptr,
+            const std::vector<float>& scales) -> LiteRtTensorT& {
+      auto& t = add_tensor(name, kLiteRtElementTypeInt8, {out_ch, kIn});
+      SetWeightsFromUnownedBuffer(
+          t.Weights(),
+          litert::BufferRef<uint8_t>(ptr, static_cast<size_t>(out_ch) * kIn));
+      t.SetQarams(MakePerChannelQuantization(
+          scales, std::vector<int64_t>(scales.size(), 0), /*quantized_dim=*/0,
+          t));
+      return t;
+    };
+    const auto add_fc = [&](LiteRtTensorT& in, LiteRtTensorT& w,
+                            const char* name,
+                            int32_t out_ch) -> LiteRtTensorT& {
+      auto& out =
+          add_tensor(name, kLiteRtElementTypeFloat32, {1, rows, out_ch});
+      auto& op = graph.EmplaceOp();
+      op.SetOpCode(kLiteRtOpCodeTflFullyConnected);
+      tflite::FullyConnectedOptionsT fc_options;
+      fc_options.keep_num_dims = true;
+      tflite::BuiltinOptionsUnion options;
+      options.Set(std::move(fc_options));
+      litert::internal::SetTflOptions(op, std::move(options));
+      litert::internal::AttachInput(&in, op);
+      litert::internal::AttachInput(&w, op);
+      litert::internal::AttachOutput(&out, op);
+      return out;
+    };
+    auto& x = add_tensor("x", kLiteRtElementTypeFloat32, {1, rows, kIn});
+    graph.Inputs().push_back(&x);
+    auto& wa = add_int8("w_a", out_a, ptr_a, sa);
+    auto& wb = add_int8("w_b", out_b, ptr_b, sb);
+    auto& ws = add_int8("w_single", out_single, ptr_single, ss);
+    // Single FC reads abs(x) so it does not merge into the (w_a, w_b) group.
+    auto& x_abs =
+        add_tensor("x_abs", kLiteRtElementTypeFloat32, {1, rows, kIn});
+    auto& abs_op = graph.EmplaceOp();
+    abs_op.SetOpCode(kLiteRtOpCodeTflAbs);
+    litert::internal::AttachInput(&x, abs_op);
+    litert::internal::AttachOutput(&x_abs, abs_op);
+
+    auto& ya = add_fc(x, wa, "y_a", out_a);
+    auto& yb = add_fc(x, wb, "y_b", out_b);
+    auto& ys = add_fc(x_abs, ws, "y_single", out_single);
+    graph.Outputs().push_back(&ya);
+    graph.Outputs().push_back(&yb);
+    graph.Outputs().push_back(&ys);
+    return model;
+  };
+
+  LiteRtModelT model = build_model(
+      kRows, kOutA, kOutB, kOutSingle,
+      reinterpret_cast<const uint8_t*>(w_a.data()),
+      reinterpret_cast<const uint8_t*>(w_b.data()),
+      reinterpret_cast<const uint8_t*>(w_single.data()), s_a, s_b, s_single);
+
+  const std::vector<size_t> out_counts = {
+      static_cast<size_t>(kRows) * kOutA, static_cast<size_t>(kRows) * kOutB,
+      static_cast<size_t>(kRows) * kOutSingle};
+  std::vector<std::vector<float>> on_out;
+  {
+    ScopedTestEnv env("LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM", nullptr);
+    auto built = litert::nvidia::BuildTensorRtEngine(litert::compiler::Subgraph(
+        LrtGetCompilerContext(), &model.Subgraph(0)));
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    const std::string layers = EngineLayers(*built);
+    EXPECT_NE(layers.find("cuda_subbyte_gemv_group_"), std::string::npos)
+        << layers;
+    EXPECT_NE(layers.find("cuda_subbyte_gemv_"), std::string::npos) << layers;
+    on_out = RunEngineFloatOutputs(*built, x_vals, out_counts);
+  }
+  std::vector<std::vector<float>> off_out;
+  {
+    ScopedTestEnv env("LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM", "0");
+    auto built = litert::nvidia::BuildTensorRtEngine(litert::compiler::Subgraph(
+        LrtGetCompilerContext(), &model.Subgraph(0)));
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    const std::string layers = EngineLayers(*built);
+    EXPECT_EQ(layers.find("cuda_subbyte_gemv_"), std::string::npos) << layers;
+    off_out = RunEngineFloatOutputs(*built, x_vals, out_counts);
+  }
+
+  // Check sampled rows against both FP64 reference and the =0 TensorRT build.
+  auto check_against_ref =
+      [&](const std::vector<float>& actual, const std::vector<float>& baseline,
+          const std::vector<int8_t>& w, const std::vector<float>& scales,
+          int32_t out_ch, bool abs_x) {
+        for (int32_t r : {0, 63, 64, 127, 512, kRows - 1}) {
+          double err_ref_sq = 0.0;
+          double err_off_sq = 0.0;
+          double ref_sq = 0.0;
+          for (int32_t ch = 0; ch < out_ch; ++ch) {
+            double sum = 0.0;
+            for (int32_t k = 0; k < kIn; ++k) {
+              double xv = x_vals[static_cast<size_t>(r) * kIn + k];
+              if (abs_x) xv = std::fabs(xv);
+              sum += xv * w[static_cast<size_t>(ch) * kIn + k];
+            }
+            const double expected = sum * scales[ch];
+            const size_t idx = static_cast<size_t>(r) * out_ch + ch;
+            ASSERT_TRUE(std::isfinite(actual[idx])) << r << "," << ch;
+            err_ref_sq += (actual[idx] - expected) * (actual[idx] - expected);
+            err_off_sq +=
+                (actual[idx] - baseline[idx]) * (actual[idx] - baseline[idx]);
+            ref_sq += expected * expected;
+          }
+          EXPECT_LE(std::sqrt(err_ref_sq), 3.0e-3 * std::sqrt(ref_sq))
+              << "row=" << r;
+          EXPECT_LE(std::sqrt(err_off_sq), 1.0e-2 * std::sqrt(ref_sq))
+              << "row=" << r;
+        }
+      };
+  ASSERT_EQ(on_out.size(), 3u);
+  ASSERT_EQ(off_out.size(), 3u);
+  check_against_ref(on_out[0], off_out[0], w_a, s_a, kOutA, /*abs_x=*/false);
+  check_against_ref(on_out[1], off_out[1], w_b, s_b, kOutB, /*abs_x=*/false);
+  check_against_ref(on_out[2], off_out[2], w_single, s_single, kOutSingle,
+                    /*abs_x=*/true);
+
+#ifndef _WIN32
+  // Shared weight store across M=1 (decode) and M=1024 (prefill) reuses every
+  // INT8 entry (both single and 2-op group, including small-N shapes) with
+  // zero duplicate segments or pieces.
+  if (litert::nvidia::TensorRtWeightHoldersSupported()) {
+    constexpr int32_t kSmallA = 512;
+    constexpr int32_t kSmallB = 256;
+    constexpr int32_t kSmallSingle = 260;
+    const auto sw_a = fill_int8(static_cast<size_t>(kSmallA) * kIn, 404u);
+    const auto sw_b = fill_int8(static_cast<size_t>(kSmallB) * kIn, 505u);
+    const auto sw_single =
+        fill_int8(static_cast<size_t>(kSmallSingle) * kIn, 606u);
+    const auto ss_a = fill_scales(kSmallA, 0.001f);
+    const auto ss_b = fill_scales(kSmallB, 0.0015f);
+    const auto ss_single = fill_scales(kSmallSingle, 0.0008f);
+
+    constexpr uint64_t kGranule = 2u << 20;
+    constexpr uint64_t kOffA = 4096;
+    // Leave 4096-byte gaps so WeightStoreBuilder keeps adjacent weight buffers
+    // as distinct pieces instead of coalescing contiguous ranges.
+    const uint64_t off_b = (kOffA + sw_a.size() + 4095) / 4096 * 4096 + 4096;
+    const uint64_t off_s = (off_b + sw_b.size() + 4095) / 4096 * 4096 + 4096;
+    std::vector<uint8_t> file_bytes(off_s + sw_single.size() + 256, 0);
+    std::memcpy(file_bytes.data() + kOffA, sw_a.data(), sw_a.size());
+    std::memcpy(file_bytes.data() + off_b, sw_b.data(), sw_b.size());
+    std::memcpy(file_bytes.data() + off_s, sw_single.data(), sw_single.size());
+
+    const std::string path =
+        testing::TempDir() + "/int8_cuda_gemm_shared_weights.bin";
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(write(fd, file_bytes.data(), file_bytes.size()),
+              static_cast<ssize_t>(file_bytes.size()));
+    auto* mapping = static_cast<const uint8_t*>(mmap(nullptr, file_bytes.size(),
+                                                     PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE, fd, 0));
+    close(fd);
+    ASSERT_NE(mapping, MAP_FAILED);
+
+    auto store = litert::nvidia::TensorRtWeightStoreBuilder::Create(
+        path, kGranule, /*segment_bytes=*/kGranule);
+    ASSERT_TRUE(store.HasValue()) << store.Error().Message();
+    ScopedTestEnv env("LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM", nullptr);
+
+    LiteRtModelT decode_model =
+        build_model(/*rows=*/1, kSmallA, kSmallB, kSmallSingle, mapping + kOffA,
+                    mapping + off_b, mapping + off_s, ss_a, ss_b, ss_single);
+    auto decode_built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(),
+                                   &decode_model.Subgraph(0)),
+        {}, store->get());
+    ASSERT_TRUE(decode_built.HasValue()) << decode_built.Error().Message();
+    (*store)->EndPartition();
+    const size_t segments_after_decode = (*store)->segments().size();
+    ASSERT_EQ(segments_after_decode, 1u);
+    const size_t pieces_after_decode = (*store)->segments()[0].pieces.size();
+    const uint64_t bytes_after_decode = (*store)->segments()[0].size;
+    EXPECT_EQ(pieces_after_decode, 3u);
+
+    LiteRtModelT prefill_model =
+        build_model(kRows, kSmallA, kSmallB, kSmallSingle, mapping + kOffA,
+                    mapping + off_b, mapping + off_s, ss_a, ss_b, ss_single);
+    auto prefill_built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(),
+                                   &prefill_model.Subgraph(0)),
+        {}, store->get());
+    ASSERT_TRUE(prefill_built.HasValue()) << prefill_built.Error().Message();
+    (*store)->EndPartition();
+
+    EXPECT_EQ((*store)->segments().size(), segments_after_decode);
+    EXPECT_EQ((*store)->segments()[0].pieces.size(), pieces_after_decode);
+    EXPECT_EQ((*store)->segments()[0].size, bytes_after_decode);
+    EXPECT_EQ(prefill_built->weight_holders.size(), 1u);
+    const std::string prefill_layers = EngineLayers(*prefill_built);
+    EXPECT_NE(prefill_layers.find("cuda_subbyte_gemv_group_"),
+              std::string::npos)
+        << prefill_layers;
+    EXPECT_NE(prefill_layers.find("cuda_subbyte_gemv_"), std::string::npos)
+        << prefill_layers;
+
+    munmap(const_cast<uint8_t*>(mapping), file_bytes.size());
+    unlink(path.c_str());
+  }
+#endif
 }

@@ -153,6 +153,18 @@ struct LiteRtNvidiaMoeShape {
   int32_t model_dim;   // a multiple of 32
   int32_t hidden_dim;  // a multiple of 32
   int32_t gate;        // 1: tanh GELU, 2: erf GELU, 3: SiLU
+  // Prefill (more rows than kLiteRtNvidiaInt4BlockGemvMaxRows), nonzero: each
+  // token's row is normed and scaled once, the experts' grouped GEMMs gather
+  // their rows, and what they compute is held per routed (token, expert) pair.
+  // Zero: the rows are gathered ahead of the GEMMs, each token's normed and
+  // scaled once per routed expert and written where the GEMM reads it back,
+  // and every buffer holds the rows padded to the experts' tiles (the pairs
+  // and up to a tile of 128 rows per expert). The output is the same bit for
+  // bit. A launch's workspace is the one its shape asks for
+  // (LiteRtNvidiaMoeWorkspaceBytes, LiteRtNvidiaMoeBlockWorkspaceBytes), which
+  // is smaller with unique_rows, so an engine carries the value it was built
+  // with.
+  int32_t unique_rows;
 };
 
 // Whether the launch takes the shape: rows >= 1, top_k in [1, 32], experts
@@ -165,12 +177,26 @@ extern "C" size_t LiteRtNvidiaMoeWorkspaceBytes(
 
 // A few rows (decode, a verify step: rows <= kLiteRtNvidiaInt4BlockGemvMaxRows)
 // run one GEMV per routed expert; more rows (prefill) are grouped by expert
-// so that an expert's weights are read once per tile of tokens.
+// so that an expert's weights are read once per tile of tokens
+// (LiteRtNvidiaMoeShape::unique_rows says how the tokens' rows reach it).
 extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4Block(
     const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
     const void* activation, const int32_t* top_indices,
     const float* top_weights, const float* per_expert_scale, void* workspace,
     void* output, cudaStream_t stream);
+
+// Mixture-of-experts feed-forward routed directly from BF16 router logits
+// [..., logits_stride] at column slice [logits_offset, logits_offset + experts)
+// without a fused router GEMV or RMS norm. When `select_bf16_prob != 0`, each
+// row's softmax probabilities are rounded to BF16 before top-k selection (ties
+// to lower index), and with `renormalize != 0` the FP32 sum of the selected
+// BF16 probabilities and each renormalized weight are rounded to BF16.
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogits(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* activation, const void* logits, int32_t logits_offset,
+    int32_t logits_stride, int renormalize, int select_bf16_prob,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
 
 // The whole mixture-of-experts block of a layer from the residual stream
 // `activation` [rows, model_dim]: the router's RMS norm (router_norm_scale,

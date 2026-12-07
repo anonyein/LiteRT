@@ -88,7 +88,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 33;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 41;
 
 enum class PartitionPolicy {
   kDefault,
@@ -645,6 +645,9 @@ std::string BuildCompilerSdkVersion() {
   // NVIDIA configuration.
   constexpr const char* kCompileEnvironmentVariables[] = {
       "CUDA_VISIBLE_DEVICES",
+      // How the mixture-of-experts plugins of an engine take prefill's rows,
+      // and with it the workspace they ask for (moe_plugin.h).
+      "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS",
       "LITERT_NVIDIA_TENSORRT_ALLOW_TF32",
       "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR",
       "LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH",
@@ -673,6 +676,7 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FUSE_SWIGLU",
       "LITERT_NVIDIA_TENSORRT_GLOBAL_ATTENTION_PLUGIN",
       "LITERT_NVIDIA_TENSORRT_INT8_BLOCKWISE_GEMM",
+      "LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM",
       "LITERT_NVIDIA_TENSORRT_JIT_HANDLE",
       "LITERT_NVIDIA_TENSORRT_MAX_FC_WEIGHT_BYTES",
       "LITERT_NVIDIA_TENSORRT_MAX_FILL_BYTES",
@@ -715,6 +719,9 @@ std::string BuildCompilerSdkVersion() {
   constexpr const char* kSwitchEnvironmentVariables[] = {
       "LITERT_NVIDIA_MEGAKERNEL",
       "LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION",
+      // =0: keep the per-thread value loop for many-row FP16 row caches
+      // instead of vectorized loads.
+      "LITERT_NVIDIA_DECODE_ATTENTION_FAST_ROW",
       // The batched decode engines built beside each decode engine.
       "LITERT_NVIDIA_DISPATCH_SLOTS",
       // Qwen 4's n-gram hash and lookups in the engine.
@@ -726,6 +733,23 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FUSE_PLE",
       // =0: the combine's injection projection as a GEMV of its own.
       "LITERT_NVIDIA_TENSORRT_FUSE_HYPER_CONNECTION_COMBINE",
+      // =0: keep INT8 sparse-attention value caches as [B, H, D, S] columns
+      // instead of [B, H, S, D] rows.
+      "LITERT_NVIDIA_TENSORRT_INT8_VALUE_CACHE_ROWS",
+      // =0: CUDA-core FP32 path; =1: single-pass FP16 tiled path; =2 or unset:
+      // high-precision split-weight tiled path.
+      "LITERT_NVIDIA_QSA_INT8_TILED",
+      // =0: lower INT8 cache updates via scatter instead of the cache-write
+      // plugin (which also disables transposed INT8 value caches).
+      "LITERT_NVIDIA_TENSORRT_INT8_CACHE_WRITE",
+      // =0: keep odml.short_conv_step and odml.gated_delta_block as two FP32
+      // plugins instead of fusing them into one BF16-I/O plugin.
+      "LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
+      // =0: keep standalone softmax/top-k/renorm ahead of MoE instead of
+      // routing from logits inside the MoE plugin.
+      "LITERT_NVIDIA_TENSORRT_FUSE_MOE_LOGITS_ROUTING",
+      // =0: keep BF16 QkvNormRope outputs and patch-based ring CacheUpdate.
+      "LITERT_NVIDIA_TENSORRT_LOCAL_KV_FAST_WRITE",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
