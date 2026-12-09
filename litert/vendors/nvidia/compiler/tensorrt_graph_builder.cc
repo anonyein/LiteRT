@@ -54,6 +54,7 @@
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
+#include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
@@ -84,6 +85,7 @@
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
+#include "litert/vendors/nvidia/trtllm/concat_last_axis.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
@@ -6924,6 +6926,7 @@ class TensorRtGraphBuilder {
     layer->getOutput(0)->setName(KeepName(UniqueName(output_name)));
     owned_plugins_.push_back(std::move(plugin));
     uses_cuda_subbyte_gemv_ = true;
+    plugin_backed_tensors_.insert(layer->getOutput(0));
     return layer->getOutput(0);
   }
 
@@ -8304,7 +8307,11 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT reshape layer");
     }
     layer->setReshapeDimensions(output_dims);
-    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
+    nvinfer1::ITensor* reshaped = layer->getOutput(0);
+    if (plugin_backed_tensors_.count(input) != 0) {
+      plugin_backed_tensors_.insert(reshaped);
+    }
+    return SetOutputTensor(op.Outputs()[0], reshaped);
   }
 
   Expected<void> LowerPack(const Op& op) {
@@ -8329,6 +8336,15 @@ class TensorRtGraphBuilder {
       expanded_inputs.push_back(expanded);
     }
 
+    LITERT_ASSIGN_OR_RETURN(
+        auto maybe_concat,
+        MaybeAddConcatLastAxisPlugin(
+            expanded_inputs, axis, /*allow_partial_plugin_match=*/false,
+            "LiteRtNvidiaConcatLastAxis_pack_" +
+                std::to_string(op.Outputs()[0].TensorIndex())));
+    if (maybe_concat.has_value()) {
+      return SetOutputTensor(op.Outputs()[0], *maybe_concat);
+    }
     auto* layer = network_->addConcatenation(
         expanded_inputs.data(), static_cast<int32_t>(expanded_inputs.size()));
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
@@ -8441,7 +8457,165 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT reshape helper layer");
     }
     layer->setReshapeDimensions(dims);
-    return layer->getOutput(0);
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    if (plugin_backed_tensors_.count(input) != 0) {
+      plugin_backed_tensors_.insert(out);
+    }
+    return out;
+  }
+
+  static bool IsFromRotatedLinear(const Tensor& tensor) {
+    auto def = tensor.GetDefiningOp();
+    if (def.HasValue() && def->Code() == kLiteRtOpCodeTflReshape &&
+        !def->Inputs().empty()) {
+      def = def->Inputs()[0].GetDefiningOp();
+    }
+    return def.HasValue() && def->Code() == kLiteRtOpCodeShloComposite &&
+           CompositeOpName(*def) == kRotatedLinearCompositeName;
+  }
+
+  static bool AnyOpInputFromRotatedLinear(const Op& op) {
+    for (const auto& input : op.Inputs()) {
+      if (IsFromRotatedLinear(input)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Workaround for a TensorRT-RTX Myelin bug on sm_89/sm_120: last-axis
+  // network_->addConcatenation with outer_rows > 1 over direct IPluginV3
+  // outputs can elide or scramble rows t >= 1. Emit LiteRtNvidiaConcatLastAxis
+  // for BF16/FP32 plugin-backed inputs along the last axis when outer_rows > 1.
+  Expected<std::optional<nvinfer1::ITensor*>> MaybeAddConcatLastAxisPlugin(
+      absl::Span<nvinfer1::ITensor* const> inputs, int32_t axis,
+      bool allow_partial_plugin_match, const std::string& layer_name_prefix) {
+    if (inputs.size() < kLiteRtNvidiaConcatLastAxisMinInputs ||
+        inputs[0] == nullptr) {
+      return std::optional<nvinfer1::ITensor*>();
+    }
+    const auto dtype = inputs[0]->getType();
+    if (dtype != nvinfer1::DataType::kBF16 &&
+        dtype != nvinfer1::DataType::kFLOAT) {
+      return std::optional<nvinfer1::ITensor*>();
+    }
+    const auto dims0 = inputs[0]->getDimensions();
+    const int32_t rank = dims0.nbDims;
+    if (rank < 2 || axis != rank - 1) {
+      return std::optional<nvinfer1::ITensor*>();
+    }
+    int64_t outer_rows = 1;
+    for (int32_t a = 0; a < axis; ++a) {
+      if (dims0.d[a] <= 0 ||
+          outer_rows > std::numeric_limits<int32_t>::max() / dims0.d[a]) {
+        return std::optional<nvinfer1::ITensor*>();
+      }
+      outer_rows *= dims0.d[a];
+    }
+    if (outer_rows <= 1) {
+      return std::optional<nvinfer1::ITensor*>();
+    }
+
+    bool all_plugin_backed = true;
+    bool any_plugin_backed = false;
+    for (nvinfer1::ITensor* t : inputs) {
+      if (t == nullptr || t->getType() != dtype) {
+        return std::optional<nvinfer1::ITensor*>();
+      }
+      const auto dims = t->getDimensions();
+      if (dims.nbDims != rank || dims.d[axis] <= 0 ||
+          dims.d[axis] > std::numeric_limits<int32_t>::max()) {
+        return std::optional<nvinfer1::ITensor*>();
+      }
+      for (int32_t a = 0; a < axis; ++a) {
+        if (dims.d[a] != dims0.d[a]) {
+          return std::optional<nvinfer1::ITensor*>();
+        }
+      }
+      const bool backed = plugin_backed_tensors_.count(t) != 0;
+      all_plugin_backed = all_plugin_backed && backed;
+      any_plugin_backed = any_plugin_backed || backed;
+    }
+    if (!(all_plugin_backed ||
+          (allow_partial_plugin_match && any_plugin_backed))) {
+      return std::optional<nvinfer1::ITensor*>();
+    }
+
+    const int32_t elem_bytes = dtype == nvinfer1::DataType::kFLOAT ? 4 : 2;
+    auto launch_group = [&](absl::Span<nvinfer1::ITensor* const> group,
+                            int32_t part_idx) -> Expected<nvinfer1::ITensor*> {
+      LiteRtNvidiaConcatLastAxisShape shape{};
+      shape.num_inputs = static_cast<int32_t>(group.size());
+      shape.outer_rows = static_cast<int32_t>(outer_rows);
+      shape.element_bytes = elem_bytes;
+      for (int32_t i = 0; i < shape.num_inputs; ++i) {
+        shape.widths[i] =
+            static_cast<int32_t>(group[i]->getDimensions().d[axis]);
+      }
+      if (!LiteRtNvidiaConcatLastAxisSupports(&shape)) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "ConcatLastAxis shape is not supported");
+      }
+      TrtPtr<nvinfer1::IPluginV3> plugin(
+          CreateConcatLastAxisPlugin(shape.num_inputs));
+      if (!plugin) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to create CUDA concat last-axis plugin");
+      }
+      auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+          *network_, group.data(), shape.num_inputs, *plugin);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add CUDA concat last-axis plugin layer");
+      }
+      const std::string name =
+          part_idx == 0 ? layer_name_prefix
+                        : layer_name_prefix + "_p" + std::to_string(part_idx);
+      layer->setName(KeepName(UniqueName(name)));
+      layer->getOutput(0)->setName(
+          KeepName(UniqueName("cuda_concat_last_axis")));
+      owned_plugins_.push_back(std::move(plugin));
+      plugin_backed_tensors_.insert(layer->getOutput(0));
+      return layer->getOutput(0);
+    };
+
+    if (inputs.size() <= kLiteRtNvidiaConcatLastAxisMaxInputs) {
+      auto res = launch_group(inputs, /*part_idx=*/0);
+      if (!res.HasValue()) {
+        if (res.Error().Status() == kLiteRtStatusErrorUnsupported) {
+          return std::optional<nvinfer1::ITensor*>();
+        }
+        return res.Error();
+      }
+      return std::optional<nvinfer1::ITensor*>(*res);
+    }
+
+    std::vector<nvinfer1::ITensor*> pending(inputs.begin(), inputs.end());
+    int32_t part_idx = 0;
+    while (pending.size() > 1) {
+      std::vector<nvinfer1::ITensor*> next;
+      for (size_t offset = 0; offset < pending.size();) {
+        const size_t rem = pending.size() - offset;
+        if (rem == 1) {
+          next.push_back(pending[offset]);
+          break;
+        }
+        const size_t take = std::min<size_t>(
+            rem, static_cast<size_t>(kLiteRtNvidiaConcatLastAxisMaxInputs));
+        auto res = launch_group(
+            absl::MakeConstSpan(pending).subspan(offset, take), part_idx++);
+        if (!res.HasValue()) {
+          if (res.Error().Status() == kLiteRtStatusErrorUnsupported) {
+            return std::optional<nvinfer1::ITensor*>();
+          }
+          return res.Error();
+        }
+        next.push_back(*res);
+        offset += take;
+      }
+      pending = std::move(next);
+    }
+    return std::optional<nvinfer1::ITensor*>(pending.front());
   }
 
   Expected<void> LowerUnpack(const Op& op) {
@@ -11048,23 +11222,36 @@ class TensorRtGraphBuilder {
         }
       }
     }
-    auto* layer = network_->addConcatenation(
-        inputs.data(), static_cast<int32_t>(inputs.size()));
-    if (layer == nullptr || layer->getOutput(0) == nullptr) {
-      return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add TensorRT concatenation layer");
-    }
     int32_t axis = 0;
     LITERT_RETURN_IF_ERROR(
         op.ctx()->get_concatenation_axis_option(op.Get(), &axis));
-    const int rank = inputs[0]->getDimensions().nbDims;
+    const int rank = inputs.empty() ? 0 : inputs[0]->getDimensions().nbDims;
     if (axis < 0) {
       axis += rank;
     }
-    layer->setAxis(axis);
-    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
     LITERT_ASSIGN_OR_RETURN(
-        auto* out, AddFusedActivation(layer->getOutput(0), activation));
+        auto maybe_concat,
+        MaybeAddConcatLastAxisPlugin(
+            inputs, axis,
+            /*allow_partial_plugin_match=*/AnyOpInputFromRotatedLinear(op),
+            "LiteRtNvidiaConcatLastAxis_t" +
+                std::to_string(op.Outputs()[0].TensorIndex())));
+    nvinfer1::ITensor* concat_out = nullptr;
+    if (maybe_concat.has_value()) {
+      concat_out = *maybe_concat;
+    } else {
+      auto* layer = network_->addConcatenation(
+          inputs.data(), static_cast<int32_t>(inputs.size()));
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT concatenation layer");
+      }
+      layer->setAxis(axis);
+      concat_out = layer->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(auto* out,
+                            AddFusedActivation(concat_out, activation));
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
@@ -14658,14 +14845,24 @@ class TensorRtGraphBuilder {
         at += static_cast<int32_t>(dims.d[dims.nbDims - 1]);
         parts.push_back(part);
       }
-      auto* concat = network_->addConcatenation(
-          parts.data(), static_cast<int32_t>(parts.size()));
-      if (concat == nullptr || concat->getOutput(0) == nullptr) {
-        return Error(kLiteRtStatusErrorCompilation,
-                     "Failed to concatenate the gated DeltaNet projections");
+      LITERT_ASSIGN_OR_RETURN(
+          auto maybe_concat,
+          MaybeAddConcatLastAxisPlugin(
+              parts, parts[0]->getDimensions().nbDims - 1,
+              /*allow_partial_plugin_match=*/false,
+              "LiteRtNvidiaConcatLastAxis_gdn_" + std::to_string(index)));
+      if (maybe_concat.has_value()) {
+        proj = *maybe_concat;
+      } else {
+        auto* concat = network_->addConcatenation(
+            parts.data(), static_cast<int32_t>(parts.size()));
+        if (concat == nullptr || concat->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to concatenate the gated DeltaNet projections");
+        }
+        concat->setAxis(parts[0]->getDimensions().nbDims - 1);
+        proj = concat->getOutput(0);
       }
-      concat->setAxis(parts[0]->getDimensions().nbDims - 1);
-      proj = concat->getOutput(0);
       p.proj_stride = at;
       // The lowered projections carry their biases (FinishFullyConnected),
       // which the plugin would add again: it takes zeros instead.
@@ -16069,7 +16266,8 @@ class TensorRtGraphBuilder {
 
   // A matched odml.short_conv_step + odml.gated_delta_block pair whose inputs
   // come either from two projections of one fused GEMV group (join == false) or
-  // from odml.rotated_linear projections joined in BF16 (join == true).
+  // from separate odml.rotated_linear projections passed as split BF16 inputs
+  // (join == true).
   struct FusedGatedDeltaBlock {
     LiteRtOp conv_op = nullptr;
     ShortConvStepOp conv;
@@ -16082,7 +16280,7 @@ class TensorRtGraphBuilder {
   // Records every odml.short_conv_step -> odml.gated_delta_block pair fed by
   // two projections of one fused GEMV group or by odml.rotated_linear
   // projections so LowerFusedGatedDeltaBlock can emit one BF16-in/BF16-out
-  // plugin (dropping the slice and cast kernels between them).
+  // plugin (dropping the intermediate slice and cast kernels).
   // LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the two FP32 plugins.
   Expected<void> FindFusedGatedDeltaBlocks(const Subgraph& subgraph) {
     if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
@@ -16204,21 +16402,19 @@ class TensorRtGraphBuilder {
         if (conv_d.size() != 3 || zba_d.size() != 3 || conv_d[0] != zba_d[0] ||
             conv_d[1] != zba_d[1] ||
             static_cast<int64_t>(conv_d[0]) * conv_d[1] != bp.tokens ||
-            conv_d[2] != expected_channels || zba_d[2] != expected_zba ||
-            expected_channels + expected_zba >
-                std::numeric_limits<int32_t>::max()) {
+            conv_d[2] != expected_channels || zba_d[2] != expected_zba) {
           continue;
         }
-        LiteRtNvidiaFusedGatedDeltaBlockParams probe{};
+        LiteRtNvidiaFusedGatedDeltaBlockSplitParams probe{};
         probe.block = bp;
         probe.taps = cp.taps;
         probe.silu = cp.silu;
         probe.channels_last = cp.channels_last;
-        probe.proj_stride =
-            static_cast<int32_t>(expected_channels + expected_zba);
+        probe.conv_stride = static_cast<int32_t>(expected_channels);
         probe.conv_offset = 0;
-        probe.zba_offset = static_cast<int32_t>(expected_channels);
-        if (!LiteRtNvidiaFusedGatedDeltaBlockSupports(&probe)) continue;
+        probe.zba_stride = static_cast<int32_t>(expected_zba);
+        probe.zba_offset = 0;
+        if (!LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&probe)) continue;
         join = true;
       }
       unlowered_ops_.insert(conv->Get());
@@ -16248,55 +16444,58 @@ class TensorRtGraphBuilder {
     const std::string suffix = std::to_string(in[5].TensorIndex());
     LiteRtNvidiaFusedGatedDeltaBlockParams p{};
     nvinfer1::ITensor* proj = nullptr;
+    nvinfer1::ITensor* conv_proj = nullptr;
+    nvinfer1::ITensor* zba_proj = nullptr;
     if (entry.join) {
-      const int64_t proj_stride_64 =
-          static_cast<int64_t>(entry.conv.params.channels) + expected_zba_64;
-      if (proj_stride_64 <= std::numeric_limits<int32_t>::max()) {
-        p.block = entry.block.params;
-        p.taps = entry.conv.params.taps;
-        p.silu = entry.conv.params.silu;
-        p.channels_last = entry.conv.params.channels_last;
-        p.proj_stride = static_cast<int32_t>(proj_stride_64);
-        p.conv_offset = 0;
-        p.zba_offset = entry.conv.params.channels;
-        if (LiteRtNvidiaFusedGatedDeltaBlockSupports(&p)) {
-          LITERT_ASSIGN_OR_RETURN(auto* conv_proj,
-                                  GetTensor(conv_op.Inputs()[0]));
-          LITERT_ASSIGN_OR_RETURN(auto* zba_proj, GetTensor(in[1]));
-          const auto conv_dims = conv_proj->getDimensions();
-          const auto zba_dims = zba_proj->getDimensions();
-          if (conv_dims.nbDims >= 2 && zba_dims.nbDims >= 2 &&
-              GemmRows(conv_proj) == p.block.tokens &&
-              GemmRows(zba_proj) == p.block.tokens &&
-              conv_dims.d[conv_dims.nbDims - 1] == entry.conv.params.channels &&
-              zba_dims.d[zba_dims.nbDims - 1] == expected_zba) {
-            LITERT_ASSIGN_OR_RETURN(
-                conv_proj, AddCastTensor(conv_proj, nvinfer1::DataType::kBF16));
-            LITERT_ASSIGN_OR_RETURN(
-                zba_proj, AddCastTensor(zba_proj, nvinfer1::DataType::kBF16));
+      LiteRtNvidiaFusedGatedDeltaBlockSplitParams sp{};
+      sp.block = entry.block.params;
+      sp.taps = entry.conv.params.taps;
+      sp.silu = entry.conv.params.silu;
+      sp.channels_last = entry.conv.params.channels_last;
+      sp.conv_stride = entry.conv.params.channels;
+      sp.conv_offset = 0;
+      sp.zba_stride = expected_zba;
+      sp.zba_offset = 0;
+      if (LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp)) {
+        LITERT_ASSIGN_OR_RETURN(auto* raw_conv_proj,
+                                GetTensor(conv_op.Inputs()[0]));
+        LITERT_ASSIGN_OR_RETURN(auto* raw_zba_proj, GetTensor(in[1]));
+        const auto conv_dims = raw_conv_proj->getDimensions();
+        const auto zba_dims = raw_zba_proj->getDimensions();
+        if (conv_dims.nbDims >= 2 && zba_dims.nbDims >= 2 &&
+            GemmRows(raw_conv_proj) == sp.block.tokens &&
+            GemmRows(raw_zba_proj) == sp.block.tokens &&
+            conv_dims.d[conv_dims.nbDims - 1] == entry.conv.params.channels &&
+            zba_dims.d[zba_dims.nbDims - 1] == expected_zba) {
+          LITERT_ASSIGN_OR_RETURN(
+              conv_proj,
+              AddCastTensor(raw_conv_proj, nvinfer1::DataType::kBF16));
+          LITERT_ASSIGN_OR_RETURN(
+              zba_proj, AddCastTensor(raw_zba_proj, nvinfer1::DataType::kBF16));
+          if (conv_dims.nbDims != 2 || conv_dims.d[0] != sp.block.tokens ||
+              conv_dims.d[1] != entry.conv.params.channels) {
             nvinfer1::Dims conv_2d{};
             conv_2d.nbDims = 2;
-            conv_2d.d[0] = p.block.tokens;
+            conv_2d.d[0] = sp.block.tokens;
             conv_2d.d[1] = entry.conv.params.channels;
-            nvinfer1::Dims zba_2d{};
-            zba_2d.nbDims = 2;
-            zba_2d.d[0] = p.block.tokens;
-            zba_2d.d[1] = expected_zba;
             LITERT_ASSIGN_OR_RETURN(conv_proj,
                                     ReshapeTensor(conv_proj, conv_2d));
-            LITERT_ASSIGN_OR_RETURN(zba_proj, ReshapeTensor(zba_proj, zba_2d));
-            nvinfer1::ITensor* parts[2] = {conv_proj, zba_proj};
-            auto* concat = network_->addConcatenation(parts, 2);
-            if (concat == nullptr || concat->getOutput(0) == nullptr) {
-              return Error(kLiteRtStatusErrorCompilation,
-                           "Failed to join rotated projections for fused "
-                           "gated_delta_block");
-            }
-            concat->setAxis(1);
-            concat->setName(
-                KeepName(UniqueName("fused_gdb_proj_concat_" + suffix)));
-            proj = concat->getOutput(0);
           }
+          if (zba_dims.nbDims != 2 || zba_dims.d[0] != sp.block.tokens ||
+              zba_dims.d[1] != expected_zba) {
+            nvinfer1::Dims zba_2d{};
+            zba_2d.nbDims = 2;
+            zba_2d.d[0] = sp.block.tokens;
+            zba_2d.d[1] = expected_zba;
+            LITERT_ASSIGN_OR_RETURN(zba_proj, ReshapeTensor(zba_proj, zba_2d));
+          }
+          p.block = sp.block;
+          p.taps = sp.taps;
+          p.silu = sp.silu;
+          p.channels_last = sp.channels_last;
+          p.proj_stride = entry.conv.params.channels;
+          p.conv_offset = 0;
+          p.zba_offset = 0;
         }
       }
     } else {
@@ -16324,7 +16523,10 @@ class TensorRtGraphBuilder {
         }
       }
     }
-    if (proj == nullptr) {
+    const bool ready = entry.join
+                           ? (conv_proj != nullptr && zba_proj != nullptr)
+                           : (proj != nullptr);
+    if (!ready) {
       LITERT_RETURN_IF_ERROR(LowerCompositeShortConvStep(conv_op));
       return LowerCompositeGatedDeltaBlock(op);
     }
@@ -16366,8 +16568,12 @@ class TensorRtGraphBuilder {
                          nvinfer1::DataType::kFLOAT));
     LITERT_ASSIGN_OR_RETURN(auto* state, GetFp32StateInput(in[5]));
 
-    std::vector<nvinfer1::ITensor*> inputs = {proj, conv_state, conv_weight,
-                                              constants, state};
+    std::vector<nvinfer1::ITensor*> inputs;
+    if (entry.join) {
+      inputs = {conv_proj, zba_proj, conv_state, conv_weight, constants, state};
+    } else {
+      inputs = {proj, conv_state, conv_weight, constants, state};
+    }
     if (entry.conv.has_valid_len) {
       LITERT_ASSIGN_OR_RETURN(auto* valid_len, GetTensor(conv_op.Inputs()[3]));
       if (valid_len->getType() != nvinfer1::DataType::kINT32) {
@@ -16399,7 +16605,7 @@ class TensorRtGraphBuilder {
     }
 
     TrtPtr<nvinfer1::IPluginV3> plugin(CreateFusedGatedDeltaBlockPlugin(
-        p, entry.conv.has_valid_len, entry.block.has_mask));
+        p, entry.conv.has_valid_len, entry.block.has_mask, entry.join));
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to create the fused gated_delta_block plugin");
@@ -19302,6 +19508,7 @@ class TensorRtGraphBuilder {
   std::vector<std::string> output_names_;
   int next_name_id_ = 0;
   bool uses_cuda_subbyte_gemv_ = false;
+  std::unordered_set<const nvinfer1::ITensor*> plugin_backed_tensors_;
   // Whether the subgraph holds a gated_delta_update op or the
   // odml.gated_delta_block around one, which puts its blockwise GEMMs on the
   // int8 tensor cores by default: set by Build.
