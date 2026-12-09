@@ -30,6 +30,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -55,10 +56,14 @@
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
+#include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
+#include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_op.h"
+#include "litert/vendors/nvidia/compiler/moe_input_rotation.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_scale_blocks.h"
 #include "litert/vendors/nvidia/compiler/ple_tail_plugin.h"
@@ -67,6 +72,9 @@
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_decomposition.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_op.h"
+#include "litert/vendors/nvidia/compiler/rotated_linear_prologue_plugin.h"
 #include "litert/vendors/nvidia/compiler/slot_network.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
@@ -85,11 +93,13 @@
 #include "litert/vendors/nvidia/trtllm/hyper_connection.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_int8.h"
 #include "litert/vendors/nvidia/trtllm/ple_tail.h"
 #include "litert/vendors/nvidia/trtllm/qkv_norm_rope.h"
 #include "litert/vendors/nvidia/trtllm/qsa_indexer.h"
 #include "litert/vendors/nvidia/trtllm/qsa_sparse_attention.h"
 #include "litert/vendors/nvidia/trtllm/quant_linear.h"
+#include "litert/vendors/nvidia/trtllm/rotated_linear_prologue.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 #include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
@@ -2042,9 +2052,58 @@ struct MoeCustomOp {
   int32_t gate = 0;        // LiteRtNvidiaMoeShape::gate
   int32_t rows = 0;        // n
   int32_t scale_type = 0;  // 0 FP32, 1 FP16
+  int32_t weight_encoding = kMoeWeightsInt4;
+  int32_t hidden_rot_q2_index = -1;
+  int32_t hidden_rot_q1_index = -1;
+  int32_t hidden_rot_d = 0;
+  int32_t hidden_rot_m = 0;
+
+  bool HasHiddenRotation() const { return hidden_rot_q2_index >= 0; }
+  bool HasExtensions() const {
+    return weight_encoding != kMoeWeightsInt4 || HasHiddenRotation();
+  }
 };
 
-std::optional<MoeCustomOp> ParseMoeCustomOp(const Op& op) {
+std::optional<MoeCustomOp> ParseMoeNewForm(
+    const Op& op, const char** reject_reason = nullptr) {
+  ParsedMoeOp parsed;
+  const char* reason = ParseMoeExt(op, MoeExtEnvSwitches(), &parsed);
+  if (reason != nullptr) {
+    if (reject_reason != nullptr) *reject_reason = reason;
+    return std::nullopt;
+  }
+  const LiteRtNvidiaMoeShape shape = {parsed.rows,       parsed.top_k,
+                                      parsed.experts,    parsed.model_dim,
+                                      parsed.hidden_dim, parsed.gate};
+  const bool shape_supported = parsed.weight_encoding == kMoeWeightsInt8
+                                   ? LiteRtNvidiaMoeInt8Supports(&shape)
+                                   : LiteRtNvidiaMoeSupports(&shape);
+  if (!shape_supported) {
+    if (reject_reason != nullptr) *reject_reason = "kernel_shape";
+    return std::nullopt;
+  }
+  MoeCustomOp moe;
+  moe.experts = parsed.experts;
+  moe.top_k = parsed.top_k;
+  moe.model_dim = parsed.model_dim;
+  moe.hidden_dim = parsed.hidden_dim;
+  moe.gate = parsed.gate;
+  moe.rows = parsed.rows;
+  moe.scale_type = parsed.scale_type;
+  moe.weight_encoding = parsed.weight_encoding;
+  moe.hidden_rot_q2_index = parsed.hidden_rot_q2_index;
+  moe.hidden_rot_q1_index = parsed.hidden_rot_q1_index;
+  moe.hidden_rot_d = parsed.hidden_rot_d;
+  moe.hidden_rot_m = parsed.hidden_rot_m;
+  if (reject_reason != nullptr) *reject_reason = nullptr;
+  return moe;
+}
+
+std::optional<MoeCustomOp> ParseMoeCustomOp(
+    const Op& op, const char** reject_reason = nullptr) {
+  if (MoeOpHasNewForm(op)) {
+    return ParseMoeNewForm(op, reject_reason);
+  }
   const auto code = op.CustomCode();
   if (!code || *code != "moe" || op.Inputs().size() != 10 ||
       op.Outputs().size() != 1) {
@@ -2785,23 +2844,37 @@ std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
   return result;
 }
 
-// The experts stay in the model file until the engine runs: the plugin needs
-// the file the weight store maps (LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH).
+// Why the builder does not take a "moe" custom op, as a stable token for the
+// compile log (tracked_ops_log.h), or null if it takes it. The experts stay
+// in the model file until the engine runs: the plugin needs the file the
+// weight store maps (LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH).
+const char* MoeRejectReason(const Op& op) {
+  const char* reason = nullptr;
+  if (!ParseMoeCustomOp(op, &reason).has_value()) {
+    return reason != nullptr ? reason : "unsupported_form";
+  }
+  const char* model_path = std::getenv("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH");
+  if (model_path == nullptr || model_path[0] == '\0') {
+    return "model_path_unset";
+  }
+  return BlockwiseFcPathEnabled() ? nullptr : "blockwise_path_disabled";
+}
+
 Expected<bool> IsCustomOpSupported(const Op& op) {
   if (ParseGatedDeltaUpdate(op).has_value()) {
     return true;
   }
-  if (!ParseMoeCustomOp(op).has_value()) {
+  const auto code = op.CustomCode();
+  if (!code || *code != kMoeCustomCode) {
     return false;
   }
-  const char* model_path = std::getenv("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH");
-  if (model_path == nullptr || model_path[0] == '\0') {
+  const char* reason = MoeRejectReason(op);
+  if (reason != nullptr && std::strcmp(reason, "model_path_unset") == 0) {
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX: the moe op needs the model path "
                "(LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH) for its experts");
-    return false;
   }
-  return BlockwiseFcPathEnabled();
+  return reason == nullptr;
 }
 
 // The GPU cache composite has a different contract from its fallback DUS:
@@ -3252,10 +3325,45 @@ std::optional<QuantFactorizedMlpComposite> ParseQuantFactorizedMlpComposite(
   return parsed;
 }
 
+// Why the builder does not take an odml.rotated_linear composite, as a stable
+// token for the compile log (tracked_ops_log.h), or null if it takes it: what
+// its operands and attributes say (rotated_linear_op.h), then what its
+// decomposition says (rotated_linear_decomposition.h).
+const char* RotatedLinearRejectReason(const Op& op) {
+  const RotatedLinearSwitches& switches = RotatedLinearEnvSwitches();
+  static const bool warned = [&switches] {
+    if (switches.dynamic_int8_unknown) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA TensorRT-RTX: unknown value of "
+                 "LITERT_NVIDIA_TENSORRT_ROTATED_LINEAR_DYNAMIC_INT8 (expected "
+                 "spec, reference or float); using spec");
+    }
+    return true;
+  }();
+  static_cast<void>(warned);
+  if (!switches.enabled) {
+    return "switch_off";
+  }
+  RotatedLinearOp parsed;
+  if (const char* reason = ParseRotatedLinear(
+          op, switches, &parsed, MaxTensorRtFullyConnectedWeightBytes());
+      reason != nullptr) {
+    return reason;
+  }
+  if (const char* reason = RotatedLinearDecompositionReason(op, parsed);
+      reason != nullptr) {
+    return reason;
+  }
+  return nullptr;
+}
+
 Expected<bool> IsCompositeSupported(const Op& op) {
   const std::string name = CompositeOpName(op);
   if (name.empty() || !NativeCompositeEnabled(name)) {
     return false;
+  }
+  if (name == kRotatedLinearCompositeName) {
+    return RotatedLinearRejectReason(op) == nullptr;
   }
   if (name == "odml.rms_norm") {
     if (op.Inputs().size() < 1 || op.Inputs().size() > 2 ||
@@ -4964,11 +5072,13 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindPrefillAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindCompositeAttentionBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindMoeBlocks(subgraph));
+    FindRotatedLinearRowSumKeys(subgraph);
     LITERT_RETURN_IF_ERROR(FindGatedDeltaNetBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcMixBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
+    LITERT_RETURN_IF_ERROR(FindMoeInputRotations(subgraph));
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -4992,6 +5102,8 @@ class TensorRtGraphBuilder {
     }
     LITERT_RETURN_IF_ERROR(AddUnjoinedQuantCacheUpdates());
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
+    LogRotatedLinearSummary();
+    LogMoeExtSummary();
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
     memory_profiler_.Log("graph_lowered");
 
@@ -13399,6 +13511,9 @@ class TensorRtGraphBuilder {
 
   std::optional<MoeRouting> FindMoeRouting(const Op& op,
                                            const MoeCustomOp& moe) {
+    if (moe.HasExtensions()) {
+      return std::nullopt;
+    }
     if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER",
                     /*default_value=*/true)) {
       return std::nullopt;
@@ -14004,7 +14119,7 @@ class TensorRtGraphBuilder {
     for (const auto& op : subgraph.Ops()) {
       if (op.Code() != kLiteRtOpCodeTflCustom) continue;
       const auto moe = ParseMoeCustomOp(op);
-      if (!moe.has_value()) continue;
+      if (!moe.has_value() || moe->weight_encoding == kMoeWeightsInt8) continue;
       MoeBlockPlan plan;
       plan.routing = FindMoeRouting(op, *moe);
       if (plan.routing.has_value() &&
@@ -15953,24 +16068,26 @@ class TensorRtGraphBuilder {
   }
 
   // A matched odml.short_conv_step + odml.gated_delta_block pair whose inputs
-  // come from two projections of one fused GEMV group.
+  // come either from two projections of one fused GEMV group (join == false) or
+  // from odml.rotated_linear projections joined in BF16 (join == true).
   struct FusedGatedDeltaBlock {
     LiteRtOp conv_op = nullptr;
     ShortConvStepOp conv;
     GatedDeltaBlockOp block;
     LiteRtOp conv_fc = nullptr;
     LiteRtOp zba_fc = nullptr;
+    bool join = false;
   };
 
   // Records every odml.short_conv_step -> odml.gated_delta_block pair fed by
-  // two projections of one fused GEMV group so LowerFusedGatedDeltaBlock can
-  // emit one BF16-in/BF16-out plugin (dropping the slice and cast kernels
-  // between them). LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the
-  // two FP32 plugins.
+  // two projections of one fused GEMV group or by odml.rotated_linear
+  // projections so LowerFusedGatedDeltaBlock can emit one BF16-in/BF16-out
+  // plugin (dropping the slice and cast kernels between them).
+  // LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK=0 keeps the two FP32 plugins.
   Expected<void> FindFusedGatedDeltaBlocks(const Subgraph& subgraph) {
     if (!EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_BLOCK",
                     /*default_value=*/true) ||
-        !FuseGemvGroupsEnabled() || !Fp16ActivationsEnabled() ||
+        !Fp16ActivationsEnabled() ||
         ModeFloatType() != nvinfer1::DataType::kBF16) {
       return {};
     }
@@ -16031,8 +16148,10 @@ class TensorRtGraphBuilder {
         }
       }
       if (conv_state_out_used_before_block) continue;
-      const auto conv_fc = conv->Inputs()[0].GetDefiningOp();
-      const auto zba_fc = op.Inputs()[1].GetDefiningOp();
+      const Tensor conv_in = conv->Inputs()[0];
+      const Tensor zba_in = op.Inputs()[1];
+      const auto conv_fc = conv_in.GetDefiningOp();
+      const auto zba_fc = zba_in.GetDefiningOp();
       if (!conv_fc || !zba_fc || conv_fc->Get() == zba_fc->Get()) continue;
       const auto valid_fc = [&](const Op& fc) {
         return fc.Code() == kLiteRtOpCodeTflFullyConnected &&
@@ -16042,25 +16161,71 @@ class TensorRtGraphBuilder {
                unlowered_ops_.count(fc.Get()) == 0 &&
                hc_mix_projections_.count(fc.Get()) == 0;
       };
-      if (!valid_fc(*conv_fc) || !valid_fc(*zba_fc) ||
-          conv_fc->Inputs()[0].Get() != zba_fc->Inputs()[0].Get()) {
-        continue;
-      }
-      const auto conv_info = InspectSubbyteGemvWeights(conv_fc->Inputs()[1]);
-      const auto zba_info = InspectSubbyteGemvWeights(zba_fc->Inputs()[1]);
-      if (!conv_info || !zba_info ||
-          conv_info->bit_width != zba_info->bit_width ||
-          conv_info->columns != zba_info->columns ||
-          conv_info->scale_block != zba_info->scale_block ||
-          conv_info->rows != expected_channels ||
-          zba_info->rows != expected_zba) {
-        continue;
+      bool join = false;
+      if (FuseGemvGroupsEnabled() && valid_fc(*conv_fc) && valid_fc(*zba_fc) &&
+          conv_fc->Inputs()[0].Get() == zba_fc->Inputs()[0].Get()) {
+        const auto conv_info = InspectSubbyteGemvWeights(conv_fc->Inputs()[1]);
+        const auto zba_info = InspectSubbyteGemvWeights(zba_fc->Inputs()[1]);
+        if (!conv_info || !zba_info ||
+            conv_info->bit_width != zba_info->bit_width ||
+            conv_info->columns != zba_info->columns ||
+            conv_info->scale_block != zba_info->scale_block ||
+            conv_info->rows != expected_channels ||
+            zba_info->rows != expected_zba) {
+          continue;
+        }
+      } else {
+        const auto producer_ready = [&](const Op& producer) {
+          const auto ready = [&](const Op& candidate) {
+            const auto it = op_order_.find(candidate.Get());
+            return it != op_order_.end() && it->second < op_order_[op.Get()] &&
+                   unlowered_ops_.count(candidate.Get()) == 0;
+          };
+          if (!ready(producer)) return false;
+          if (producer.Code() == kLiteRtOpCodeTflConcatenation) {
+            for (const auto& piece : producer.Inputs()) {
+              const auto piece_op = piece.GetDefiningOp();
+              if (!piece_op || !ready(*piece_op)) return false;
+            }
+          }
+          return true;
+        };
+        if (conv_in.Get() == zba_in.Get() ||
+            !IsRotatedLinearProjection(conv_in, &graph_outputs_) ||
+            !IsRotatedLinearProjection(zba_in, &graph_outputs_) ||
+            !producer_ready(*conv_fc) || !producer_ready(*zba_fc)) {
+          continue;
+        }
+        const auto conv_type = conv_in.RankedTensorType();
+        const auto zba_type = zba_in.RankedTensorType();
+        if (!conv_type || !zba_type) continue;
+        const auto conv_d = conv_type->Layout().Dimensions();
+        const auto zba_d = zba_type->Layout().Dimensions();
+        if (conv_d.size() != 3 || zba_d.size() != 3 || conv_d[0] != zba_d[0] ||
+            conv_d[1] != zba_d[1] ||
+            static_cast<int64_t>(conv_d[0]) * conv_d[1] != bp.tokens ||
+            conv_d[2] != expected_channels || zba_d[2] != expected_zba ||
+            expected_channels + expected_zba >
+                std::numeric_limits<int32_t>::max()) {
+          continue;
+        }
+        LiteRtNvidiaFusedGatedDeltaBlockParams probe{};
+        probe.block = bp;
+        probe.taps = cp.taps;
+        probe.silu = cp.silu;
+        probe.channels_last = cp.channels_last;
+        probe.proj_stride =
+            static_cast<int32_t>(expected_channels + expected_zba);
+        probe.conv_offset = 0;
+        probe.zba_offset = static_cast<int32_t>(expected_channels);
+        if (!LiteRtNvidiaFusedGatedDeltaBlockSupports(&probe)) continue;
+        join = true;
       }
       unlowered_ops_.insert(conv->Get());
       fused_gdb_anchor_ops_[op.Get()] = fused_gdb_blocks_.size();
       fused_gdb_blocks_.push_back(
           FusedGatedDeltaBlock{conv->Get(), *conv_parsed, *block_parsed,
-                               conv_fc->Get(), zba_fc->Get()});
+                               conv_fc->Get(), zba_fc->Get(), join});
       ++found;
     }
     if (candidates != 0) {
@@ -16075,38 +16240,96 @@ class TensorRtGraphBuilder {
   Expected<void> LowerFusedGatedDeltaBlock(const Op& op, size_t index) {
     const FusedGatedDeltaBlock& entry = fused_gdb_blocks_[index];
     const Op conv_op(op.ctx(), entry.conv_op);
-    const auto conv_it = gemv_group_slices_.find(entry.conv_fc);
-    const auto zba_it = gemv_group_slices_.find(entry.zba_fc);
-    const int32_t expected_zba =
-        entry.block.params.value_heads * (entry.block.params.value_dim + 2);
-    const bool grouped =
-        conv_it != gemv_group_slices_.end() &&
-        zba_it != gemv_group_slices_.end() &&
-        conv_it->second.fused != nullptr &&
-        conv_it->second.fused == zba_it->second.fused &&
-        conv_it->second.fused->getType() == nvinfer1::DataType::kBF16 &&
-        conv_it->second.columns == entry.conv.params.channels &&
-        zba_it->second.columns == expected_zba &&
-        GemmRows(conv_it->second.fused) == entry.block.params.tokens;
+    const int64_t expected_zba_64 =
+        static_cast<int64_t>(entry.block.params.value_heads) *
+        (entry.block.params.value_dim + 2);
+    const int32_t expected_zba = static_cast<int32_t>(expected_zba_64);
+    const auto& in = op.Inputs();
+    const std::string suffix = std::to_string(in[5].TensorIndex());
     LiteRtNvidiaFusedGatedDeltaBlockParams p{};
-    if (grouped) {
-      p.block = entry.block.params;
-      p.taps = entry.conv.params.taps;
-      p.silu = entry.conv.params.silu;
-      p.channels_last = entry.conv.params.channels_last;
-      p.proj_stride = conv_it->second.stride;
-      p.conv_offset = conv_it->second.offset;
-      p.zba_offset = zba_it->second.offset;
+    nvinfer1::ITensor* proj = nullptr;
+    if (entry.join) {
+      const int64_t proj_stride_64 =
+          static_cast<int64_t>(entry.conv.params.channels) + expected_zba_64;
+      if (proj_stride_64 <= std::numeric_limits<int32_t>::max()) {
+        p.block = entry.block.params;
+        p.taps = entry.conv.params.taps;
+        p.silu = entry.conv.params.silu;
+        p.channels_last = entry.conv.params.channels_last;
+        p.proj_stride = static_cast<int32_t>(proj_stride_64);
+        p.conv_offset = 0;
+        p.zba_offset = entry.conv.params.channels;
+        if (LiteRtNvidiaFusedGatedDeltaBlockSupports(&p)) {
+          LITERT_ASSIGN_OR_RETURN(auto* conv_proj,
+                                  GetTensor(conv_op.Inputs()[0]));
+          LITERT_ASSIGN_OR_RETURN(auto* zba_proj, GetTensor(in[1]));
+          const auto conv_dims = conv_proj->getDimensions();
+          const auto zba_dims = zba_proj->getDimensions();
+          if (conv_dims.nbDims >= 2 && zba_dims.nbDims >= 2 &&
+              GemmRows(conv_proj) == p.block.tokens &&
+              GemmRows(zba_proj) == p.block.tokens &&
+              conv_dims.d[conv_dims.nbDims - 1] == entry.conv.params.channels &&
+              zba_dims.d[zba_dims.nbDims - 1] == expected_zba) {
+            LITERT_ASSIGN_OR_RETURN(
+                conv_proj, AddCastTensor(conv_proj, nvinfer1::DataType::kBF16));
+            LITERT_ASSIGN_OR_RETURN(
+                zba_proj, AddCastTensor(zba_proj, nvinfer1::DataType::kBF16));
+            nvinfer1::Dims conv_2d{};
+            conv_2d.nbDims = 2;
+            conv_2d.d[0] = p.block.tokens;
+            conv_2d.d[1] = entry.conv.params.channels;
+            nvinfer1::Dims zba_2d{};
+            zba_2d.nbDims = 2;
+            zba_2d.d[0] = p.block.tokens;
+            zba_2d.d[1] = expected_zba;
+            LITERT_ASSIGN_OR_RETURN(conv_proj,
+                                    ReshapeTensor(conv_proj, conv_2d));
+            LITERT_ASSIGN_OR_RETURN(zba_proj, ReshapeTensor(zba_proj, zba_2d));
+            nvinfer1::ITensor* parts[2] = {conv_proj, zba_proj};
+            auto* concat = network_->addConcatenation(parts, 2);
+            if (concat == nullptr || concat->getOutput(0) == nullptr) {
+              return Error(kLiteRtStatusErrorCompilation,
+                           "Failed to join rotated projections for fused "
+                           "gated_delta_block");
+            }
+            concat->setAxis(1);
+            concat->setName(
+                KeepName(UniqueName("fused_gdb_proj_concat_" + suffix)));
+            proj = concat->getOutput(0);
+          }
+        }
+      }
+    } else {
+      const auto conv_it = gemv_group_slices_.find(entry.conv_fc);
+      const auto zba_it = gemv_group_slices_.find(entry.zba_fc);
+      const bool grouped =
+          conv_it != gemv_group_slices_.end() &&
+          zba_it != gemv_group_slices_.end() &&
+          conv_it->second.fused != nullptr &&
+          conv_it->second.fused == zba_it->second.fused &&
+          conv_it->second.fused->getType() == nvinfer1::DataType::kBF16 &&
+          conv_it->second.columns == entry.conv.params.channels &&
+          zba_it->second.columns == expected_zba &&
+          GemmRows(conv_it->second.fused) == entry.block.params.tokens;
+      if (grouped) {
+        p.block = entry.block.params;
+        p.taps = entry.conv.params.taps;
+        p.silu = entry.conv.params.silu;
+        p.channels_last = entry.conv.params.channels_last;
+        p.proj_stride = conv_it->second.stride;
+        p.conv_offset = conv_it->second.offset;
+        p.zba_offset = zba_it->second.offset;
+        if (LiteRtNvidiaFusedGatedDeltaBlockSupports(&p)) {
+          proj = conv_it->second.fused;
+        }
+      }
     }
-    if (!grouped || !LiteRtNvidiaFusedGatedDeltaBlockSupports(&p)) {
+    if (proj == nullptr) {
       LITERT_RETURN_IF_ERROR(LowerCompositeShortConvStep(conv_op));
       return LowerCompositeGatedDeltaBlock(op);
     }
 
-    const auto& in = op.Inputs();
     const bool channels_last = p.channels_last != 0;
-    const std::string suffix = std::to_string(in[5].TensorIndex());
-    nvinfer1::ITensor* proj = conv_it->second.fused;
     LITERT_ASSIGN_OR_RETURN(auto* conv_state,
                             GetFp32StateInput(conv_op.Inputs()[1]));
     const auto conv_bytes = conv_op.Inputs()[2].Weights().Bytes();
@@ -16255,6 +16478,9 @@ class TensorRtGraphBuilder {
     source.model_path = weight_store_->source_path();
     source.model_size = weight_store_->source_size();
     source.scale_type = moe->scale_type;
+    source.weight_encoding = moe->weight_encoding;
+    source.hidden_rot_d = moe->hidden_rot_d;
+    source.hidden_rot_q1 = moe->hidden_rot_q1_index >= 0 ? 1 : 0;
     const int piece_inputs[6] = {3, 5, 7, 4, 6, 8};
     for (int i = 0; i < 6; ++i) {
       const auto bytes = op.Inputs()[piece_inputs[i]].Weights().Bytes();
@@ -16427,6 +16653,7 @@ class TensorRtGraphBuilder {
           /*logits_routed=*/true, logits_offset, logits_routing->renormalize,
           logits_routing->select_bf16_prob));
       inputs = {x, logits, expert_scale};
+      LITERT_RETURN_IF_ERROR(AddMoeHiddenRotationConstants(op, *moe, &inputs));
     } else {
       LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(op.Inputs()[0]));
       LITERT_ASSIGN_OR_RETURN(x, AddCastTensor(x, nvinfer1::DataType::kBF16));
@@ -16441,6 +16668,7 @@ class TensorRtGraphBuilder {
       plugin.reset(CreateMoePlugin(moe->experts, moe->top_k, moe->model_dim,
                                    moe->hidden_dim, moe->gate, source));
       inputs = {x, top_weights, top_indices, expert_scale};
+      LITERT_RETURN_IF_ERROR(AddMoeHiddenRotationConstants(op, *moe, &inputs));
     }
     if (!plugin) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -16457,15 +16685,31 @@ class TensorRtGraphBuilder {
     layer->setName(KeepName(UniqueName(name)));
     layer->getOutput(0)->setName(KeepName(UniqueName(name)));
     owned_plugins_.push_back(std::move(plugin));
-    LITERT_LOG(LITERT_INFO,
-               "NVIDIA TensorRT-RTX CUDA mixture of experts: experts=%d "
-               "top_k=%d model_dim=%d hidden_dim=%d rows=%d weights at %llu%s",
-               moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim,
-               moe->rows, static_cast<unsigned long long>(source.offsets[0]),
-               block.has_value()            ? " (the layer's whole block)"
-               : routing.has_value()        ? " (router fused)"
-               : logits_routing.has_value() ? " (logits routed)"
-                                            : "");
+    std::string ext_suffix;
+    if (moe->weight_encoding == kMoeWeightsCenteredInt2) {
+      ext_suffix += " cint2";
+    } else if (moe->weight_encoding == kMoeWeightsInt2) {
+      ext_suffix += " int2";
+    } else if (moe->weight_encoding == kMoeWeightsInt8) {
+      ext_suffix += " int8";
+    }
+    if (moe->HasHiddenRotation()) {
+      ext_suffix += " hidden_rot=" + std::to_string(moe->hidden_rot_d) + "x" +
+                    std::to_string(moe->hidden_rot_m);
+    }
+    LITERT_LOG(
+        LITERT_INFO,
+        "NVIDIA TensorRT-RTX CUDA mixture of experts: experts=%d "
+        "top_k=%d model_dim=%d hidden_dim=%d rows=%d weights at %llu%s%s",
+        moe->experts, moe->top_k, moe->model_dim, moe->hidden_dim, moe->rows,
+        static_cast<unsigned long long>(source.offsets[0]),
+        block.has_value()            ? " (the layer's whole block)"
+        : routing.has_value()        ? " (router fused)"
+        : logits_routing.has_value() ? " (logits routed)"
+                                     : "",
+        ext_suffix.c_str());
+    RecordMoeExtLowered(*moe, block.has_value(), routing.has_value(),
+                        logits_routing.has_value());
     if (block.has_value()) {
       // The ops the block replaced never lower; its output is the next
       // residual stream, in that tensor's shape (the plugin's output has the
@@ -18748,6 +18992,9 @@ class TensorRtGraphBuilder {
 
   Expected<void> LowerComposite(const Op& op) {
     const std::string name = CompositeOpName(op);
+    if (name == kRotatedLinearCompositeName) {
+      return LowerCompositeRotatedLinear(op);
+    }
     if (name == "odml.rms_norm") {
       return LowerCompositeRmsNorm(op);
     }
@@ -18897,6 +19144,10 @@ class TensorRtGraphBuilder {
     if (auto region = quant_regions_.find(op.Get());
         region != quant_regions_.end()) {
       return LowerQuantRegion(region->second);
+    }
+    if (auto rot = moe_input_rot_anchors_.find(op.Get());
+        rot != moe_input_rot_anchors_.end()) {
+      return LowerMoeInputRotation(op, rot->second);
     }
     if (unlowered_ops_.count(op.Get()) != 0) {
       return {};
@@ -19143,6 +19394,11 @@ class TensorRtGraphBuilder {
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
   // megakernel's lowering, as members of this builder.
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.inc"
+
+  // The lowerings of the odml.rotated_linear composite and of the forms of
+  // the "moe" custom op of moe_ext_op.h, as members of this builder.
+#include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"
+#include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"
 };
 
 }  // namespace
@@ -19305,6 +19561,26 @@ bool IsTensorRtOpSupported(const Op& op) {
       return false;
   }
   return result.HasValue() && result.Value();
+}
+
+TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
+  if (op.Code() == kLiteRtOpCodeShloComposite) {
+    const std::string name = CompositeOpName(op);
+    if (name != kRotatedLinearCompositeName) {
+      return {};
+    }
+    return {kRotatedLinearCompositeName, NativeCompositeEnabled(name)
+                                             ? RotatedLinearRejectReason(op)
+                                             : "native_composites_env"};
+  }
+  if (op.Code() == kLiteRtOpCodeTflCustom) {
+    const auto code = op.CustomCode();
+    if (!code || *code != kMoeCustomCode) {
+      return {};
+    }
+    return {kMoeCustomCode, MoeRejectReason(op)};
+  }
+  return {};
 }
 
 Expected<TensorRtBuildResult> BuildTensorRtEngine(
