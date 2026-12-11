@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_
 #define THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
@@ -289,6 +290,82 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
     const LiteRtNvidiaMoeBlockParams* block, void* workspace, void* output,
     cudaStream_t stream);
 
+// --- Staged decode of an arena in host memory --------------------------------
+//
+// A decode launch over an arena that lies in mapped host memory, through a
+// stage: device memory for a few of its experts. The launch copies the routed
+// experts the stage does not hold from the arena, 16 bytes a load, and runs
+// the kernels of LiteRtNvidiaLaunchMoeInt4Block over the stage, which then
+// read device memory only. A sticky stage keeps its experts from one launch
+// to the next and skips the copy of an expert routed again.
+inline constexpr int32_t kLiteRtNvidiaMoeStageMaxSlots = 64;
+
+struct LiteRtNvidiaMoeStage {
+  // Device memory of LiteRtNvidiaMoeStageBytes() bytes, aligned to 256 bytes
+  // and zero-filled once (every slot empty). It is the stage's state between
+  // launches, which are in stream order on it, and belongs to one arena: the
+  // caller's memory, not a launch's workspace.
+  void* buffer;
+  // The experts it holds: top_k <= slots <= min(experts,
+  // kLiteRtNvidiaMoeStageMaxSlots).
+  int32_t slots;
+  // Nonzero: a slot keeps its expert between launches. Zero: every expert a
+  // row routes is copied.
+  int32_t sticky;
+};
+
+// The bytes of a stage of `slots` slots for the experts of `shape` (its
+// top_k, experts and dims; not its rows) in the codes and scales of `arena`:
+// a header of 4 KiB and the experts' pieces. 0 where no stage holds them: a
+// shape or codes no decode launch takes, or slots out of their range.
+extern "C" size_t LiteRtNvidiaMoeStageBytes(const LiteRtNvidiaMoeShape* shape,
+                                            const LiteRtNvidiaMoeArena* arena,
+                                            int32_t slots);
+
+// Whether the staged launches take the shape, the arena and the stage. False
+// where the launch must take the existing path: rows above
+// kLiteRtNvidiaInt4BlockGemvMaxRows, a router or dense pieces, or INT4
+// experts in a launch that groups its rows (LiteRtNvidiaMoeArena::group_rows,
+// whose kernels round as the tensor cores do); and for an arena or a stage no
+// launch takes (a null or misaligned buffer, slots out of their range, codes
+// that are neither INT4 nor compact INT2).
+extern "C" bool LiteRtNvidiaMoeStagedSupports(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage);
+
+// LiteRtNvidiaLaunchMoeInt4Block over `arena` through `stage`. `arena` is the
+// source: its pieces may be mapped host memory (whatever its host_memory
+// says), INT4 or compact INT2, in either row order. Every row gets the bits
+// LiteRtNvidiaLaunchMoeInt4Block gives it over the same arena in device
+// memory with group_rows 0: the rows are staged and run one after the other,
+// each as a row alone. `workspace` is the one of `shape`
+// (LiteRtNvidiaMoeWorkspaceBytes). cudaErrorInvalidValue, with nothing
+// launched, where LiteRtNvidiaMoeStagedSupports is false or an argument is
+// null.
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const int32_t* top_indices, const float* top_weights,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
+
+// LiteRtNvidiaLaunchMoeInt4BlockLogits (logits_fp32 0: BF16 logits) or
+// LiteRtNvidiaLaunchMoeInt4BlockLogitsFp32 (nonzero: FP32 logits) over
+// `arena` through `stage`, likewise.
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const void* logits, int32_t logits_offset, int32_t logits_stride,
+    int renormalize, int select_bf16_prob, int logits_fp32,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
+
+// Slots found and slots copied since the buffer was zero-filled: the routed
+// (row, slot) pairs whose expert the stage held, and the experts copied into
+// it. Synchronizes the device: not for a stream that is being captured.
+extern "C" cudaError_t LiteRtNvidiaMoeStageCounters(
+    const LiteRtNvidiaMoeStage* stage, uint64_t* hits, uint64_t* copies);
+
 // Test-only override for the 64-thread (two-warp) decode hidden tier for
 // 33..64 input blocks: 0 forces the 96-thread tier, >0 forces 64 threads,
 // <0 restores the default (enabled).
@@ -328,5 +405,57 @@ extern "C" void LiteRtNvidiaResetMoeDualOccupancyForTest(void);
 extern "C" int32_t LiteRtNvidiaMoeDualHiddenSubTilesForTest(
     const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
     int32_t normed);
+
+// Test-only override for the prefill's one routing and tiling kernel
+// (LITERT_NVIDIA_MOE_PREFILL_FUSED_ROUTE; up to 65536 routed pairs): 0 forces
+// the memset and the five kernels it replaces, >0 forces the one kernel, <0
+// restores the environment setting (default on). The output bits do not
+// depend on it.
+extern "C" void LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(
+    int32_t mode);
+
+// Test-only override for the prefill's gather-combine of eight columns a
+// thread (LITERT_NVIDIA_MOE_COMBINE_VECTOR), which a launch takes where the
+// workspace and the output are aligned to 16 bytes: 0 forces the kernel of a
+// column a thread, >0 allows the vectorized one, <0 restores the environment
+// setting (default on). The output bits do not depend on it.
+extern "C" void LiteRtNvidiaSetMoeCombineVectorOverrideForTest(int32_t mode);
+
+// Test-only override for the prefill's hidden rotation with the down GEMM's
+// row scaling in one launch (LITERT_NVIDIA_MOE_ROTATION_SCALE_FUSED), which a
+// launch with unique_rows and both rotation matrices takes where
+// LiteRtNvidiaLaunchMoeHiddenRotationScaled takes its rows: 0 forces the
+// rotation and the scaling as two launches, >0 allows the one, <0 restores
+// the environment setting (default on). The output bits do not depend on it.
+extern "C" void LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(
+    int32_t mode);
+
+// Test-only: how a prefill launch (rows above
+// kLiteRtNvidiaInt4BlockGemvMaxRows) routes and combines, and where its
+// workspace holds the routing tables its GEMMs and its combine read.
+struct LiteRtNvidiaMoePrefillPlan {
+  int32_t fused_route;     // nonzero: the one routing and tiling kernel
+  int32_t vector_combine;  // nonzero: the vectorized gather-combine
+  int32_t tile_rows;       // the rows of an expert's tile: 64 or 128
+  int32_t max_tiles;       // the tiles the tables cover
+  // Byte offsets in the workspace of the int32_t tables.
+  size_t tile_experts;  // [max_tiles] a tile's expert, -1 unused
+  size_t row_source;    // [max_tiles * tile_rows] a row's token; -1 a zero
+                        // row, -2 unused
+  size_t row_self;      // [max_tiles * tile_rows] the row (with unique_rows
+                        // its pair); -1 a zero row's with unique_rows, -2
+                        // unused
+  size_t pair_row;      // [rows * top_k] a routed pair's row (with
+                        // unique_rows the pair)
+};
+
+// Test-only: fills `plan` for a launch of `shape` over `arena` with that
+// workspace and output (LiteRtNvidiaLaunchMoeInt4Block and the logits
+// launches). False for a shape that is not a prefill's or that no launch
+// takes.
+extern "C" bool LiteRtNvidiaMoePrefillPlanForTest(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoeArena* arena,
+    const void* workspace, const void* output,
+    LiteRtNvidiaMoePrefillPlan* plan);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_INT4_BLOCK_GEMV_H_

@@ -28,6 +28,7 @@
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
 
 extern "C" void LiteRtNvidiaSetMoeDecodeOptOverrideForTest(int32_t mode);
 extern "C" void LiteRtNvidiaSetGemvAdaptiveTilesOverrideForTest(int32_t mode);
@@ -4898,6 +4899,1593 @@ TEST(Int4BlockGemvTest, MoeDualDecodeCapturedReplayBitExact) {
       ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
       inputs.Read(graph_workspace.get(), graph_output.get(), &replayed);
       ExpectSameDualResult(replayed, eager);
+      // The graph read what was rewritten.
+      EXPECT_TRUE(replayed.output != previous);
+      previous = replayed.output;
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// --- Prefill routing and combine (MoeRouteTileKernel, MoeGatherCombineVec) --
+
+// Restores the environment's choice of the prefill kernels at scope exit.
+struct RestoreMoePrefillKernels {
+  ~RestoreMoePrefillKernels() {
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(-1);
+    LiteRtNvidiaSetMoeCombineVectorOverrideForTest(-1);
+  }
+};
+
+struct PrefillCase {
+  int rows;
+  int top_k;
+  int experts;
+  int model_dim;
+  int hidden_dim;
+  int routing;      // RunMoeCase's: 0 mixed, 1 the first top_k experts, 2 even
+  int invalid;      // nonzero: some pairs of no expert (-1 and `experts`)
+  int unique_rows;  // LiteRtNvidiaMoeShape's
+  int host_memory;  // LiteRtNvidiaMoeArena's: tiles of 128 rows
+  int kind;         // DualExperts::Arena's
+};
+
+// What a prefill launch left: its output's BF16 words and the routing tables
+// its GEMMs and its combine read from the workspace.
+struct PrefillResult {
+  LiteRtNvidiaMoePrefillPlan plan = {};
+  std::vector<uint16_t> output;
+  std::vector<int32_t> tile_experts;  // [max_tiles]
+  std::vector<int32_t> row_source;    // [max_tiles * tile_rows]
+  std::vector<int32_t> row_self;      // [max_tiles * tile_rows]
+  std::vector<int32_t> pair_row;      // [rows * top_k]
+};
+
+// A prefill launch's inputs on the device, a workspace with a guard after
+// it and an output with guards around it.
+struct PrefillInputs {
+  static constexpr size_t kGuard = 4096;
+  static constexpr size_t kOutputGuard = 64;
+  PrefillCase c;
+  LiteRtNvidiaMoeShape shape;
+  std::vector<int32_t> indices;  // [rows, top_k]
+  size_t workspace_bytes = 0;
+  CudaAllocation d_activation;
+  CudaAllocation d_indices;
+  CudaAllocation d_weights;
+  CudaAllocation d_expert_scale;
+  CudaAllocation d_workspace;
+  CudaAllocation d_output;
+
+  PrefillInputs(const PrefillCase& c, uint64_t seed)
+      : c(c), shape{c.rows,       c.top_k, c.experts,    c.model_dim,
+                    c.hidden_dim, 1,       c.unique_rows} {
+    EXPECT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    workspace_bytes = LiteRtNvidiaMoeWorkspaceBytes(&shape);
+    EXPECT_GT(workspace_bytes, 0u);
+    TestRandom random(seed);
+    std::vector<uint16_t> activation(static_cast<size_t>(c.rows) * c.model_dim);
+    for (uint16_t& a : activation) {
+      a = FloatToBf16Bits(random.Uniform(-1.0f, 1.0f));
+    }
+    indices.resize(static_cast<size_t>(c.rows) * c.top_k);
+    std::vector<float> weights(indices.size());
+    for (int r = 0; r < c.rows; ++r) {
+      for (int j = 0; j < c.top_k; ++j) {
+        const size_t pair = static_cast<size_t>(r) * c.top_k + j;
+        indices[pair] =
+            c.routing == 1 ? j
+            : c.routing == 2
+                ? (r * c.top_k + j) % c.experts
+                : (r % 3 == 0 ? j : (r * 5 + j * 3 + r / 7)) % c.experts;
+        if (c.invalid != 0 && pair % 11 == 3) indices[pair] = -1;
+        if (c.invalid != 0 && pair % 13 == 5) indices[pair] = c.experts;
+        weights[pair] = random.Uniform(0.05f, 0.6f);
+      }
+    }
+    if (c.invalid != 0 && c.rows > 2) {
+      // A token without an expert.
+      for (int j = 0; j < c.top_k; ++j) {
+        indices[static_cast<size_t>(2) * c.top_k + j] =
+            j % 2 == 0 ? -1 : c.experts;
+      }
+    }
+    std::vector<float> expert_scale(c.experts);
+    for (float& s : expert_scale) s = random.Uniform(0.9f, 1.1f);
+    d_activation = UploadVector(activation);
+    d_indices = UploadVector(indices);
+    d_weights = UploadVector(weights);
+    d_expert_scale = UploadVector(expert_scale);
+    d_workspace = AllocateCuda(workspace_bytes + kGuard);
+    d_output = AllocateCuda(OutputBytes() + 2 * kOutputGuard);
+  }
+
+  size_t OutputBytes() const {
+    return static_cast<size_t>(c.rows) * c.model_dim * sizeof(uint16_t);
+  }
+
+  // The launch over `arena` with its output `misalign` bytes (below
+  // kOutputGuard / 2) past an address aligned to 16 bytes.
+  PrefillResult Run(LiteRtNvidiaMoeArena arena, size_t misalign = 0) const {
+    PrefillResult result;
+    arena.host_memory = c.host_memory;
+    char* const workspace = static_cast<char*>(d_workspace.get());
+    char* const output_buffer = static_cast<char*>(d_output.get());
+    char* const output = output_buffer + kOutputGuard / 2 + misalign;
+    EXPECT_EQ(cudaMemset(workspace, 0x5a, workspace_bytes), cudaSuccess);
+    EXPECT_EQ(cudaMemset(workspace + workspace_bytes, 0xa5, kGuard),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemset(output_buffer, 0xa5, OutputBytes() + 2 * kOutputGuard),
+              cudaSuccess);
+    EXPECT_EQ(cudaMemset(output, 0xff, OutputBytes()), cudaSuccess);
+    EXPECT_TRUE(LiteRtNvidiaMoePrefillPlanForTest(&shape, &arena, workspace,
+                                                  output, &result.plan));
+    EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4Block(
+                  &shape, &arena, d_activation.get(),
+                  static_cast<const int32_t*>(d_indices.get()),
+                  static_cast<const float*>(d_weights.get()),
+                  static_cast<const float*>(d_expert_scale.get()), workspace,
+                  output, /*stream=*/nullptr),
+              cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::vector<uint8_t> guard(kGuard);
+    EXPECT_EQ(cudaMemcpy(guard.data(), workspace + workspace_bytes, kGuard,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(std::count(guard.begin(), guard.end(), 0xa5),
+              static_cast<std::ptrdiff_t>(kGuard))
+        << "the launch wrote past its workspace";
+    std::vector<uint8_t> buffer(OutputBytes() + 2 * kOutputGuard);
+    EXPECT_EQ(cudaMemcpy(buffer.data(), output_buffer, buffer.size(),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    const size_t before = kOutputGuard / 2 + misalign;
+    EXPECT_EQ(std::count(buffer.begin(), buffer.begin() + before, 0xa5),
+              static_cast<std::ptrdiff_t>(before))
+        << "the launch wrote before its output";
+    EXPECT_EQ(
+        std::count(buffer.begin() + before + OutputBytes(), buffer.end(), 0xa5),
+        static_cast<std::ptrdiff_t>(buffer.size() - before - OutputBytes()))
+        << "the launch wrote past its output";
+    result.output.resize(OutputBytes() / sizeof(uint16_t));
+    std::memcpy(result.output.data(), buffer.data() + before, OutputBytes());
+    const size_t padded =
+        static_cast<size_t>(result.plan.max_tiles) * result.plan.tile_rows;
+    const auto table = [workspace](size_t offset, size_t count,
+                                   std::vector<int32_t>* values) {
+      values->resize(count);
+      EXPECT_EQ(cudaMemcpy(values->data(), workspace + offset,
+                           count * sizeof(int32_t), cudaMemcpyDeviceToHost),
+                cudaSuccess);
+    };
+    table(result.plan.tile_experts, result.plan.max_tiles,
+          &result.tile_experts);
+    table(result.plan.row_source, padded, &result.row_source);
+    table(result.plan.row_self, padded, &result.row_self);
+    table(result.plan.pair_row, indices.size(), &result.pair_row);
+    return result;
+  }
+};
+
+void ExpectSameOutputBits(const std::vector<uint16_t>& got,
+                          const std::vector<uint16_t>& want) {
+  ASSERT_FALSE(got.empty());
+  ASSERT_EQ(got.size(), want.size());
+  size_t unwritten = 0;
+  size_t mismatches = 0;
+  size_t first = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    unwritten += std::isfinite(Bf16BitsToFloat(got[i])) ? 0 : 1;
+    if (got[i] != want[i] && mismatches++ == 0) first = i;
+  }
+  EXPECT_EQ(unwritten, 0u) << "of " << got.size();
+  EXPECT_EQ(mismatches, 0u)
+      << "output words of " << got.size() << ", first at " << first;
+}
+
+// The routing tables of a prefill launch against the routing itself: an
+// expert's tiles follow those of the experts before it, its pairs' rows
+// first (in any order: the kernels place them as their atomics fall), then
+// zero rows up to the end of the last block of 64 rows that holds a pair,
+// then unused rows; tiles past the last expert's are unused.
+void ExpectPrefillTables(const PrefillInputs& in, const PrefillResult& r) {
+  const int tile_rows = r.plan.tile_rows;
+  const int top_k = in.c.top_k;
+  const bool compact = in.c.unique_rows != 0;
+  const int32_t pairs = static_cast<int32_t>(in.indices.size());
+  ASSERT_TRUE(tile_rows == 64 || tile_rows == 128);
+  ASSERT_EQ(tile_rows, in.c.host_memory != 0 ? 128 : r.plan.tile_rows);
+  std::vector<std::vector<int32_t>> expert_pairs(in.c.experts);
+  for (int32_t pair = 0; pair < pairs; ++pair) {
+    const int32_t e = in.indices[pair];
+    if (e >= 0 && e < in.c.experts) expert_pairs[e].push_back(pair);
+  }
+  size_t errors = 0;
+  const auto expect = [&errors](bool ok, const char* what, int64_t e,
+                                int64_t at, int64_t got) {
+    if (ok) return;
+    if (errors++ < 8) {
+      ADD_FAILURE() << what << ": expert " << e << " at " << at << " got "
+                    << got;
+    }
+  };
+  int tile = 0;
+  for (int e = 0; e < in.c.experts; ++e) {
+    const std::vector<int32_t>& mine = expert_pairs[e];
+    const int count = static_cast<int>(mine.size());
+    const int tiles = (count + tile_rows - 1) / tile_rows;
+    ASSERT_LE(tile + tiles, r.plan.max_tiles);
+    const int first_row = tile * tile_rows;
+    for (int t = 0; t < tiles; ++t) {
+      expect(r.tile_experts[tile + t] == e, "tile_experts", e, tile + t,
+             r.tile_experts[tile + t]);
+    }
+    // The tokens (or with unique_rows the pairs) the expert's rows hold.
+    std::vector<int32_t> held;
+    std::vector<int32_t> want;
+    for (int i = 0; i < count; ++i) {
+      const int row = first_row + i;
+      if (compact) {
+        const int32_t pair = r.row_self[row];
+        const bool valid = pair >= 0 && pair < pairs;
+        expect(valid && r.row_source[row] == pair / top_k, "row_source", e, row,
+               r.row_source[row]);
+        held.push_back(pair);
+        want.push_back(mine[i]);
+      } else {
+        expect(r.row_self[row] == row, "row_self", e, row, r.row_self[row]);
+        held.push_back(r.row_source[row]);
+        want.push_back(mine[i] / top_k);
+      }
+    }
+    std::sort(held.begin(), held.end());
+    std::sort(want.begin(), want.end());
+    expect(held == want, "the expert's rows", e, first_row, count);
+    std::vector<uint8_t> taken(count, 0);
+    for (const int32_t pair : mine) {
+      const int32_t row = r.pair_row[pair];
+      if (compact) {
+        expect(row == pair, "pair_row", e, pair, row);
+        continue;
+      }
+      const bool inside = row >= first_row && row < first_row + count;
+      expect(inside && r.row_source[row] == pair / top_k &&
+                 taken[row - first_row] == 0,
+             "pair_row", e, pair, row);
+      if (inside) taken[row - first_row] = 1;
+    }
+    for (int i = count; i < tiles * tile_rows; ++i) {
+      const int row = first_row + i;
+      const bool zero_row = i / 64 * 64 < count;
+      const int32_t source = zero_row ? -1 : -2;
+      const int32_t self = !zero_row ? -2 : compact ? -1 : row;
+      expect(r.row_source[row] == source, "padding row_source", e, row,
+             r.row_source[row]);
+      expect(r.row_self[row] == self, "padding row_self", e, row,
+             r.row_self[row]);
+    }
+    tile += tiles;
+  }
+  for (int t = tile; t < r.plan.max_tiles; ++t) {
+    expect(r.tile_experts[t] == -1, "unused tile_experts", -1, t,
+           r.tile_experts[t]);
+    for (int i = 0; i < tile_rows; ++i) {
+      const int row = t * tile_rows + i;
+      expect(r.row_source[row] == -2 && r.row_self[row] == -2, "unused row", -1,
+             row, r.row_source[row]);
+    }
+  }
+  EXPECT_EQ(errors, 0u);
+}
+
+// One routing and tiling kernel gives the tables of the five kernels it
+// replaces (to the order of an expert's pairs within its rows, which neither
+// fixes) and the launch the same output bits: experts 7, 128, 256 and 1024
+// (every thread an expert), rows 9, 64, 130, 1000 and 1024, the three
+// routings (an expert with every row and experts with none among them),
+// pairs of no expert, rows gathered ahead and on the fly (unique_rows), tiles
+// of 64 and of 128 rows (host_memory), INT4 and INT2 experts; up to 65536
+// pairs, above which the launch keeps the five kernels.
+TEST(Int4BlockGemvTest, MoePrefillFusedRouteMatchesLegacyBitForBit) {
+  const RestoreMoePrefillKernels restore;
+  struct Experts {
+    int experts;
+    int model_dim;
+    int hidden_dim;
+  };
+  const Experts expert_sets[] = {
+      {7, 128, 64}, {128, 64, 128}, {256, 64, 64}, {1024, 64, 64}};
+  int covered_invalid[2] = {};
+  int covered_kind[DualExperts::kKinds] = {};
+  uint64_t variant = 0;
+  for (const Experts& set : expert_sets) {
+    const DualExperts experts(set.experts, set.model_dim, set.hidden_dim,
+                              set.experts);
+    for (const int rows : {9, 64, 130, 1000, 1024}) {
+      for (const int routing : {0, 1, 2}) {
+        for (const int unique_rows : {0, 1}) {
+          for (const int host_memory : {0, 1}) {
+            TestRandom pick(++variant);
+            const int top_ks[3] = {1, 4, std::min(8, set.experts)};
+            const int top_k = top_ks[pick.Below(3)];
+            const int invalid = static_cast<int>(pick.Below(2));
+            // INT2 experts are device memory's.
+            const int kind = static_cast<int>(
+                pick.Below(host_memory != 0 ? 2 : DualExperts::kKinds));
+            const PrefillCase c = {
+                rows,    top_k,   set.experts, set.model_dim, set.hidden_dim,
+                routing, invalid, unique_rows, host_memory,   kind};
+            SCOPED_TRACE(::testing::Message()
+                         << "rows=" << rows << " top_k=" << top_k
+                         << " experts=" << set.experts << " routing=" << routing
+                         << " invalid=" << invalid
+                         << " unique_rows=" << unique_rows
+                         << " host_memory=" << host_memory << " kind=" << kind);
+            ++covered_invalid[invalid];
+            ++covered_kind[kind];
+            const PrefillInputs inputs(c, 100 + variant);
+            const LiteRtNvidiaMoeArena arena =
+                experts.Arena(kind, /*expert_major=*/1);
+            LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(0);
+            const PrefillResult legacy = inputs.Run(arena);
+            ASSERT_EQ(legacy.plan.fused_route, 0);
+            ExpectPrefillTables(inputs, legacy);
+            LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(1);
+            const PrefillResult fused = inputs.Run(arena);
+            ASSERT_EQ(fused.plan.fused_route, 1);
+            ASSERT_EQ(fused.plan.tile_rows, legacy.plan.tile_rows);
+            ASSERT_EQ(fused.plan.max_tiles, legacy.plan.max_tiles);
+            ExpectPrefillTables(inputs, fused);
+            EXPECT_TRUE(fused.tile_experts == legacy.tile_experts);
+            ExpectSameOutputBits(fused.output, legacy.output);
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(covered_invalid[0], 0);
+  EXPECT_GT(covered_invalid[1], 0);
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    EXPECT_GT(covered_kind[kind], 0) << kind;
+  }
+  // 65536 pairs are the most the one kernel takes; one more token keeps the
+  // five kernels. On by default.
+  const DualExperts experts(64, 64, 64, 77);
+  for (const int rows : {2048, 2049}) {
+    SCOPED_TRACE(::testing::Message() << "rows=" << rows);
+    const PrefillCase c = {rows, 32, 64, 64, 64, 0, 1, 1, 0, 0};
+    const PrefillInputs inputs(c, 200 + rows);
+    const LiteRtNvidiaMoeArena arena = experts.Arena(0, /*expert_major=*/1);
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(0);
+    const PrefillResult legacy = inputs.Run(arena);
+    EXPECT_EQ(legacy.plan.fused_route, 0);
+    ExpectPrefillTables(inputs, legacy);
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(1);
+    const PrefillResult fused = inputs.Run(arena);
+    EXPECT_EQ(fused.plan.fused_route, rows * 32 <= 65536 ? 1 : 0);
+    ExpectPrefillTables(inputs, fused);
+    ExpectSameOutputBits(fused.output, legacy.output);
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(-1);
+    if (std::getenv("LITERT_NVIDIA_MOE_PREFILL_FUSED_ROUTE") == nullptr) {
+      EXPECT_EQ(inputs.Run(arena).plan.fused_route, rows * 32 <= 65536 ? 1 : 0);
+    }
+  }
+}
+
+// The gather-combine of eight columns a thread gives the bits of the one of
+// a column a thread: top_k 1 to 32, pairs and whole tokens of no expert,
+// model dims of 8 to 512 words of eight columns (512: two a thread), rows
+// gathered ahead and on the fly, both routing kernels. An output that is not
+// aligned to 16 bytes takes the scalar kernel, with the same bits; nothing
+// is written outside the output either way.
+TEST(Int4BlockGemvTest, MoeGatherCombineVectorMatchesScalarBitForBit) {
+  const RestoreMoePrefillKernels restore;
+  const PrefillCase cases[] = {
+      {9, 1, 7, 64, 64, 0, 1, 1, 0, 0},
+      {64, 4, 16, 320, 64, 2, 0, 0, 0, 1},
+      {130, 8, 32, 2048, 64, 0, 1, 1, 0, 2},
+      {33, 32, 40, 128, 128, 2, 1, 1, 0, 0},
+      {17, 2, 4, 4096, 64, 1, 0, 0, 1, 0},
+      {200, 8, 256, 256, 64, 0, 1, 1, 0, 3},
+      {1024, 8, 64, 192, 64, 2, 1, 0, 0, 1},
+  };
+  uint64_t seed = 300;
+  for (const PrefillCase& c : cases) {
+    const DualExperts experts(c.experts, c.model_dim, c.hidden_dim, ++seed);
+    const PrefillInputs inputs(c, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        experts.Arena(c.kind, /*expert_major=*/1);
+    for (const int32_t fused_route : {1, 0}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "rows=" << c.rows << " top_k=" << c.top_k
+                   << " experts=" << c.experts << " model_dim=" << c.model_dim
+                   << " routing=" << c.routing << " invalid=" << c.invalid
+                   << " unique_rows=" << c.unique_rows << " kind=" << c.kind
+                   << " fused_route=" << fused_route);
+      LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(fused_route);
+      LiteRtNvidiaSetMoeCombineVectorOverrideForTest(0);
+      const PrefillResult scalar = inputs.Run(arena);
+      ASSERT_EQ(scalar.plan.vector_combine, 0);
+      LiteRtNvidiaSetMoeCombineVectorOverrideForTest(1);
+      const PrefillResult vector = inputs.Run(arena);
+      ASSERT_EQ(vector.plan.vector_combine, 1);
+      ExpectSameOutputBits(vector.output, scalar.output);
+      for (const size_t misalign : {2, 8, 14}) {
+        SCOPED_TRACE(::testing::Message() << "misalign=" << misalign);
+        const PrefillResult misaligned = inputs.Run(arena, misalign);
+        ASSERT_EQ(misaligned.plan.vector_combine, 0);
+        ExpectSameOutputBits(misaligned.output, scalar.output);
+      }
+      LiteRtNvidiaSetMoeCombineVectorOverrideForTest(-1);
+      if (std::getenv("LITERT_NVIDIA_MOE_COMBINE_VECTOR") == nullptr) {
+        // On by default.
+        EXPECT_EQ(inputs.Run(arena).plan.vector_combine, 1);
+      }
+    }
+  }
+}
+
+// --- Staged decode of an arena in host memory --------------------------------
+
+struct HostDeleter {
+  void operator()(void* pointer) const { cudaFreeHost(pointer); }
+};
+using HostAllocation = std::unique_ptr<void, HostDeleter>;
+
+// The pieces of a DualExperts copied to page-locked host memory that is
+// mapped for the device (cudaHostAllocMapped), each `misalign` bytes past an
+// address aligned to 16 bytes.
+struct MappedExperts {
+  struct Piece {
+    const void* device = nullptr;  // the DualExperts' piece
+    uint8_t* host = nullptr;       // its copy, as the host addresses it
+    const void* mapped = nullptr;  // and as the device does
+    size_t bytes = 0;
+  };
+  std::vector<Piece> pieces;
+  std::vector<HostAllocation> allocations;
+
+  MappedExperts(const DualExperts& experts, int count, int model_dim,
+                int hidden_dim, size_t misalign) {
+    Add(experts.gate, static_cast<size_t>(hidden_dim) * count, model_dim,
+        misalign);
+    Add(experts.up, static_cast<size_t>(hidden_dim) * count, model_dim,
+        misalign);
+    Add(experts.down, static_cast<size_t>(model_dim) * count, hidden_dim,
+        misalign);
+  }
+
+  void Add(const DualExperts::Projection& p, size_t rows, size_t cols,
+           size_t misalign) {
+    AddPiece(p.int4, rows * cols / 2, misalign);
+    AddPiece(p.int2, rows * cols / 4, misalign);
+    AddPiece(p.fractions, rows * (cols / 32), misalign);
+    AddPiece(p.maxima, rows * sizeof(uint16_t), misalign);
+    AddPiece(p.halves, rows * (cols / 32) * sizeof(uint16_t), misalign);
+  }
+
+  void AddPiece(const CudaAllocation& device, size_t bytes, size_t misalign) {
+    void* host = nullptr;
+    ASSERT_EQ(cudaHostAlloc(&host, bytes + 16,
+                            cudaHostAllocMapped | cudaHostAllocPortable),
+              cudaSuccess);
+    allocations.emplace_back(host);
+    void* mapped = nullptr;
+    ASSERT_EQ(cudaHostGetDevicePointer(&mapped, host, 0), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(static_cast<char*>(host) + misalign, device.get(),
+                         bytes, cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    Piece piece;
+    piece.device = device.get();
+    piece.host = static_cast<uint8_t*>(host) + misalign;
+    piece.mapped = static_cast<const char*>(mapped) + misalign;
+    piece.bytes = bytes;
+    pieces.push_back(piece);
+  }
+
+  const Piece* Find(const void* device) const {
+    for (const Piece& piece : pieces) {
+      if (piece.device == device) return &piece;
+    }
+    return nullptr;
+  }
+
+  // `arena` (a DualExperts::Arena) over the copies, told to be host memory.
+  LiteRtNvidiaMoeArena Remap(LiteRtNvidiaMoeArena arena) const {
+    const auto mapped = [this](const void* device) -> const void* {
+      if (device == nullptr) return nullptr;
+      const Piece* piece = Find(device);
+      EXPECT_NE(piece, nullptr);
+      return piece != nullptr ? piece->mapped : nullptr;
+    };
+    arena.gate = static_cast<const uint8_t*>(mapped(arena.gate));
+    arena.up = static_cast<const uint8_t*>(mapped(arena.up));
+    arena.down = static_cast<const uint8_t*>(mapped(arena.down));
+    arena.gate_scales = mapped(arena.gate_scales);
+    arena.up_scales = mapped(arena.up_scales);
+    arena.down_scales = mapped(arena.down_scales);
+    arena.gate_scale_max = mapped(arena.gate_scale_max);
+    arena.up_scale_max = mapped(arena.up_scale_max);
+    arena.down_scale_max = mapped(arena.down_scale_max);
+    arena.host_memory = 1;
+    return arena;
+  }
+};
+
+// A stage's buffer: zero-filled, with bytes after it that the launches must
+// leave as they are.
+struct TestStage {
+  static constexpr size_t kGuard = 4096;
+  size_t bytes = 0;
+  CudaAllocation buffer;
+  LiteRtNvidiaMoeStage stage = {};
+
+  TestStage(const LiteRtNvidiaMoeShape& shape,
+            const LiteRtNvidiaMoeArena& arena, int32_t slots, int32_t sticky) {
+    bytes = LiteRtNvidiaMoeStageBytes(&shape, &arena, slots);
+    EXPECT_GT(bytes, static_cast<size_t>(4096));
+    buffer = AllocateCuda(bytes + kGuard);
+    if (!buffer) return;
+    EXPECT_EQ(cudaMemset(buffer.get(), 0, bytes), cudaSuccess);
+    EXPECT_EQ(
+        cudaMemset(static_cast<char*>(buffer.get()) + bytes, 0xa5, kGuard),
+        cudaSuccess);
+    stage.buffer = buffer.get();
+    stage.slots = slots;
+    stage.sticky = sticky;
+  }
+
+  void ExpectGuard() const {
+    std::vector<uint8_t> guard(kGuard);
+    ASSERT_EQ(
+        cudaMemcpy(guard.data(), static_cast<const char*>(buffer.get()) + bytes,
+                   kGuard, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_EQ(std::count(guard.begin(), guard.end(), 0xa5),
+              static_cast<std::ptrdiff_t>(kGuard))
+        << "the launch wrote past its stage";
+  }
+
+  void Counters(uint64_t* hits, uint64_t* copies) const {
+    ASSERT_EQ(LiteRtNvidiaMoeStageCounters(&stage, hits, copies), cudaSuccess);
+  }
+};
+
+// The staged launch of a DualInputs, routed as DualInputs::Launch's.
+cudaError_t LaunchStaged(const DualInputs& in,
+                         const LiteRtNvidiaMoeShape& shape,
+                         const LiteRtNvidiaMoeArena& source,
+                         const LiteRtNvidiaMoeStage& stage, int routing,
+                         int renormalize, int select_bf16_prob, void* workspace,
+                         void* output, cudaStream_t stream) {
+  const auto* expert_scale = static_cast<const float*>(in.d_expert_scale.get());
+  if (routing == 0) {
+    return LiteRtNvidiaLaunchMoeInt4BlockStaged(
+        &shape, &source, &stage, in.d_activation.get(),
+        static_cast<const int32_t*>(in.d_indices.get()),
+        static_cast<const float*>(in.d_weights.get()), expert_scale, workspace,
+        output, stream);
+  }
+  return LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
+      &shape, &source, &stage, in.d_activation.get(),
+      routing == 1 ? in.d_logits_bf16.get() : in.d_logits_fp32.get(),
+      DualInputs::kLogitsOffset, in.LogitsStride(), renormalize,
+      select_bf16_prob, /*logits_fp32=*/routing == 1 ? 0 : 1, expert_scale,
+      workspace, output, stream);
+}
+
+// An eager staged launch in the inputs' own workspace and output.
+DualResult RunStaged(const DualInputs& in, const LiteRtNvidiaMoeShape& shape,
+                     const LiteRtNvidiaMoeArena& source, const TestStage& stage,
+                     int routing, int renormalize, int select_bf16_prob) {
+  DualResult result;
+  in.Prepare(in.d_workspace.get(), in.d_output.get());
+  EXPECT_EQ(LaunchStaged(in, shape, source, stage.stage, routing, renormalize,
+                         select_bf16_prob, in.d_workspace.get(),
+                         in.d_output.get(), /*stream=*/nullptr),
+            cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  in.Read(in.d_workspace.get(), in.d_output.get(), &result);
+  stage.ExpectGuard();
+  return result;
+}
+
+// The decode launch over an arena in mapped host memory through a stage gives
+// every row the bits of the launch over the same arena in device memory with
+// its rows not grouped: INT4 experts with compact and with FP16 scales and
+// native INT2 experts of both mappings (which the kernels do not read from
+// host memory), sources in both row orders and at addresses that are and are
+// not aligned to 16 bytes, rows 1, 3 and 8, top_k 1 to 9 (the fused down
+// kernel and the kernel per pair), every thread tier, hidden dims of 32 to
+// 96, as many slots as top_k, a few more and as many as there are (64 of 80
+// experts), sticky and not, launched twice (the second finds its experts
+// staged), a routing given with pairs of no expert and experts met twice,
+// BF16 and FP32 logits, and no, one and two stages of hidden rotation.
+TEST(Int4BlockGemvTest, MoeStagedDecodeMatchesDeviceBitForBit) {
+  const RestoreMoeHiddenKernels restore;
+  struct Dims {
+    int experts;
+    int model_dim;
+    int hidden_dim;
+  };
+  const Dims dims[] = {{12, 256, 64},
+                       {12, 2048, 96},
+                       {80, 1024, 32},
+                       {6, 2816, 64},
+                       {5, 4096, 32}};
+  int covered_kind[DualExperts::kKinds][2][2] = {};  // order, misaligned
+  int covered_routing[3] = {};
+  int covered_rotation[3] = {};
+  int covered_sticky[2] = {};
+  int covered_slots[3] = {};
+  int covered_grouped = 0;
+  uint64_t variant = 0;
+  for (const Dims& d : dims) {
+    const DualExperts experts(d.experts, d.model_dim, d.hidden_dim,
+                              31 * d.model_dim + d.hidden_dim);
+    const MappedExperts aligned(experts, d.experts, d.model_dim, d.hidden_dim,
+                                /*misalign=*/0);
+    const MappedExperts misaligned(experts, d.experts, d.model_dim,
+                                   d.hidden_dim, /*misalign=*/8);
+    const int most = std::min<int>(d.experts, kLiteRtNvidiaMoeStageMaxSlots);
+    for (const int rows : {1, 3, 8}) {
+      for (const int wanted_top_k : {1, 4, 8, 9}) {
+        const int top_k = std::min(wanted_top_k, d.experts);
+        LiteRtNvidiaMoeShape shape = {rows,
+                                      top_k,
+                                      d.experts,
+                                      d.model_dim,
+                                      d.hidden_dim,
+                                      /*gate=*/1,
+                                      /*unique_rows=*/0};
+        const DualInputs inputs(shape, /*rot_d=*/16, 3000 + variant);
+        for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+          // The rest of the matrix, drawn per launch; the counts below hold
+          // every value to have been drawn.
+          TestRandom pick(7000 + ++variant);
+          const int routing = static_cast<int>(pick.Below(3));
+          const int renormalize = static_cast<int>(pick.Below(2));
+          const int select_bf16_prob = static_cast<int>(pick.Below(2));
+          const int rotation = static_cast<int>(pick.Below(3));
+          const int expert_major = static_cast<int>(pick.Below(2));
+          const int32_t sticky = static_cast<int32_t>(pick.Below(2));
+          const int odd = static_cast<int>(pick.Below(2));
+          const int slots_choice = static_cast<int>(pick.Below(3));
+          const int grouped = static_cast<int>(pick.Below(2));
+          shape.gate = 1 + static_cast<int>(pick.Below(3));
+          const int32_t slots = slots_choice == 0   ? top_k
+                                : slots_choice == 1 ? std::min(top_k + 3, most)
+                                                    : most;
+          SCOPED_TRACE(::testing::Message()
+                       << "experts=" << d.experts << " rows=" << rows
+                       << " top_k=" << top_k << " model_dim=" << d.model_dim
+                       << " hidden_dim=" << d.hidden_dim
+                       << " gate=" << shape.gate << " kind=" << kind
+                       << " expert_major=" << expert_major
+                       << " misaligned=" << odd << " slots=" << slots
+                       << " sticky=" << sticky << " routing=" << routing
+                       << " renormalize=" << renormalize << " select_bf16_prob="
+                       << select_bf16_prob << " rotation=" << rotation);
+          ++covered_kind[kind][expert_major][odd];
+          ++covered_routing[routing];
+          ++covered_rotation[rotation];
+          ++covered_sticky[sticky];
+          ++covered_slots[slots_choice];
+          const LiteRtNvidiaMoeArena device =
+              inputs.Rotated(experts.Arena(kind, expert_major), rotation);
+          const DualResult want =
+              inputs.Run(shape, device, routing, renormalize, select_bf16_prob);
+          LiteRtNvidiaMoeArena source =
+              (odd != 0 ? misaligned : aligned).Remap(device);
+          if (kind >= 2 && grouped != 0) {
+            // INT2 rows that the arena asks to be grouped are staged, and get
+            // the bits of rows that are not.
+            source.group_rows = 1;
+            ++covered_grouped;
+          }
+          const TestStage stage(shape, source, slots, sticky);
+          ASSERT_TRUE(stage.buffer);
+          ASSERT_TRUE(
+              LiteRtNvidiaMoeStagedSupports(&shape, &source, &stage.stage));
+          for (int launch = 0; launch < 2; ++launch) {
+            SCOPED_TRACE(::testing::Message() << "launch=" << launch);
+            const DualResult got =
+                RunStaged(inputs, shape, source, stage, routing, renormalize,
+                          select_bf16_prob);
+            ExpectSameOutputBits(got.output, want.output);
+          }
+          // Every routed pair of an expert was found in a slot or had its
+          // expert copied; logits route top_k experts a row.
+          uint64_t routed = static_cast<uint64_t>(rows) * top_k;
+          std::vector<int32_t> row_experts;
+          if (routing == 0) {
+            routed = 0;
+            for (size_t pair = 0; pair < inputs.indices.size(); ++pair) {
+              const int32_t e = inputs.indices[pair];
+              if (e < 0 || e >= d.experts) continue;
+              ++routed;
+              if (pair < static_cast<size_t>(top_k)) row_experts.push_back(e);
+            }
+          }
+          uint64_t hits = 0;
+          uint64_t copies = 0;
+          stage.Counters(&hits, &copies);
+          EXPECT_EQ(hits + copies, 2 * routed);
+          if (rows == 1 && sticky != 0) {
+            // The second launch copied nothing.
+            std::sort(row_experts.begin(), row_experts.end());
+            const uint64_t distinct =
+                routing == 0
+                    ? static_cast<uint64_t>(
+                          std::unique(row_experts.begin(), row_experts.end()) -
+                          row_experts.begin())
+                    : static_cast<uint64_t>(top_k);
+            EXPECT_EQ(copies, distinct);
+          }
+        }
+      }
+    }
+  }
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_GT(covered_kind[kind][i / 2][i % 2], 0)
+          << "kind=" << kind << " expert_major=" << i / 2
+          << " misaligned=" << i % 2;
+    }
+  }
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_GT(covered_routing[i], 0) << i;
+    EXPECT_GT(covered_rotation[i], 0) << i;
+    EXPECT_GT(covered_slots[i], 0) << i;
+  }
+  EXPECT_GT(covered_sticky[0], 0);
+  EXPECT_GT(covered_sticky[1], 0);
+  EXPECT_GT(covered_grouped, 0);
+}
+
+// The plan of a stage's slots on the host, by the rules the launch documents:
+// the pairs whose expert a slot holds keep it; each other expert takes the
+// slot used longest ago that the row does not use, the lowest such slot among
+// equals; a stage that is not sticky forgets its experts before every row.
+struct StageModel {
+  bool sticky;
+  uint64_t epoch = 0;
+  uint64_t hits = 0;
+  uint64_t copies = 0;
+  std::vector<int32_t> tag;
+  std::vector<uint64_t> age;
+
+  StageModel(int slots, bool sticky)
+      : sticky(sticky), tag(slots, 0), age(slots, 0) {}
+
+  int Find(int32_t expert) const {
+    for (size_t s = 0; s < tag.size(); ++s) {
+      if (tag[s] == expert + 1) return static_cast<int>(s);
+    }
+    return -1;
+  }
+
+  void Plan(const int32_t* indices, int top_k, int experts) {
+    ++epoch;
+    if (!sticky) std::fill(tag.begin(), tag.end(), 0);
+    const auto routed = [experts](int32_t e) { return e >= 0 && e < experts; };
+    for (int j = 0; j < top_k; ++j) {
+      if (!routed(indices[j])) continue;
+      const int slot = Find(indices[j]);
+      if (slot >= 0) age[slot] = epoch;
+    }
+    for (int j = 0; j < top_k; ++j) {
+      if (!routed(indices[j])) continue;
+      int slot = Find(indices[j]);
+      if (slot >= 0) {
+        ++hits;
+      } else {
+        for (size_t s = 0; s < tag.size(); ++s) {
+          if (age[s] != epoch && (slot < 0 || age[s] < age[slot])) {
+            slot = static_cast<int>(s);
+          }
+        }
+        ASSERT_GE(slot, 0);
+        tag[slot] = indices[j] + 1;
+        ++copies;
+      }
+      age[slot] = epoch;
+    }
+  }
+};
+
+// A sticky stage keeps its experts between launches and counts what it found
+// and what it copied; a stage that is not copies what every row routes. The
+// counts over a sequence of routings (experts kept, evicted, met twice, of no
+// expert, rows of a verify step) are the host model's, and the outputs the
+// device arena's throughout. That a found expert is served from its slot and
+// not read again shows with the source overwritten after a launch.
+TEST(Int4BlockGemvTest, MoeStagedStickySlotsCountHitsAndCopies) {
+  const RestoreMoeHiddenKernels restore;
+  constexpr int kExperts = 12;
+  constexpr int kTopK = 4;
+  constexpr int kSlots = 6;
+  constexpr int kModelDim = 256;
+  constexpr int kHiddenDim = 64;
+  const DualExperts experts(kExperts, kModelDim, kHiddenDim, 41);
+  const LiteRtNvidiaMoeShape one = {1,
+                                    kTopK,
+                                    kExperts,
+                                    kModelDim,
+                                    kHiddenDim,
+                                    /*gate=*/1,
+                                    /*unique_rows=*/0};
+  LiteRtNvidiaMoeShape three = one;
+  three.rows = 3;
+  DualInputs inputs_one(one, /*rot_d=*/16, 51);
+  DualInputs inputs_three(three, /*rot_d=*/16, 52);
+  struct Step {
+    int rows;
+    int32_t indices[3 * kTopK];
+  };
+  const Step steps[] = {
+      {1, {0, 1, 2, 3}},   {1, {0, 1, 2, 3}},
+      {1, {2, 3, 4, 5}},   {1, {6, 7, 0, 1}},
+      {1, {5, 5, -1, 12}}, {3, {0, 1, 2, 3, 8, 9, 10, 11, 3, 3, 0, 8}},
+      {1, {11, 10, 9, 8}}, {3, {4, -1, 4, 6, 12, 12, -1, -5, 7, 6, 5, 4}},
+  };
+  const auto set_indices = [](DualInputs* inputs, const int32_t* indices,
+                              int count) {
+    inputs->indices.assign(indices, indices + count);
+    DualInputs::Write(inputs->d_indices, inputs->indices);
+  };
+  const MappedExperts mapped(experts, kExperts, kModelDim, kHiddenDim,
+                             /*misalign=*/0);
+  for (const int kind : {0, 3}) {
+    for (const int32_t sticky : {1, 0}) {
+      const LiteRtNvidiaMoeArena device =
+          experts.Arena(kind, /*expert_major=*/1);
+      const LiteRtNvidiaMoeArena source = mapped.Remap(device);
+      const TestStage stage(one, source, kSlots, sticky);
+      ASSERT_TRUE(stage.buffer);
+      StageModel model(kSlots, sticky != 0);
+      int index = 0;
+      for (const Step& step : steps) {
+        SCOPED_TRACE(::testing::Message() << "kind=" << kind << " sticky="
+                                          << sticky << " step=" << index);
+        DualInputs& inputs = step.rows == 1 ? inputs_one : inputs_three;
+        set_indices(&inputs, step.indices, step.rows * kTopK);
+        const DualResult want =
+            inputs.Run(inputs.shape, device, /*routing=*/0, 1, 0);
+        const DualResult got =
+            RunStaged(inputs, inputs.shape, source, stage, /*routing=*/0, 1, 0);
+        ExpectSameOutputBits(got.output, want.output);
+        for (int r = 0; r < step.rows; ++r) {
+          model.Plan(step.indices + r * kTopK, kTopK, kExperts);
+        }
+        uint64_t hits = ~0ULL;
+        uint64_t copies = ~0ULL;
+        stage.Counters(&hits, &copies);
+        EXPECT_EQ(hits, model.hits);
+        EXPECT_EQ(copies, model.copies);
+        // The first steps by hand: four experts copied; the same four again;
+        // two of them and two more.
+        if (index == 0) {
+          EXPECT_EQ(hits, 0u);
+          EXPECT_EQ(copies, 4u);
+        } else if (index == 1) {
+          EXPECT_EQ(hits, sticky != 0 ? 4u : 0u);
+          EXPECT_EQ(copies, sticky != 0 ? 4u : 8u);
+        } else if (index == 2) {
+          EXPECT_EQ(hits, sticky != 0 ? 6u : 0u);
+          EXPECT_EQ(copies, sticky != 0 ? 6u : 12u);
+        }
+        ++index;
+      }
+    }
+  }
+  // The source's gate weights overwritten after a launch: the sticky stage
+  // that ran it still gives the launch's bits (it reads nothing), an empty
+  // stage and a stage that is not sticky give others (they copy), and with
+  // the source restored the latter gives the launch's bits again while the
+  // sticky one that copied the overwritten bytes keeps them.
+  const int32_t routing[kTopK] = {0, 1, 2, 3};
+  set_indices(&inputs_one, routing, kTopK);
+  const MappedExperts scratch(experts, kExperts, kModelDim, kHiddenDim,
+                              /*misalign=*/0);
+  const LiteRtNvidiaMoeArena device = experts.Arena(0, /*expert_major=*/1);
+  const LiteRtNvidiaMoeArena source = scratch.Remap(device);
+  const DualResult want = inputs_one.Run(one, device, /*routing=*/0, 1, 0);
+  const auto staged = [&](const TestStage& stage) {
+    return RunStaged(inputs_one, one, source, stage, /*routing=*/0, 1, 0)
+        .output;
+  };
+  const TestStage held(one, source, kSlots, /*sticky=*/1);
+  const TestStage empty(one, source, kSlots, /*sticky=*/1);
+  const TestStage loose(one, source, kSlots, /*sticky=*/0);
+  ASSERT_TRUE(held.buffer && empty.buffer && loose.buffer);
+  ExpectSameOutputBits(staged(held), want.output);
+  ExpectSameOutputBits(staged(loose), want.output);
+  const MappedExperts::Piece* gate = scratch.Find(device.gate);
+  ASSERT_NE(gate, nullptr);
+  for (size_t i = 0; i < gate->bytes; ++i) gate->host[i] ^= 0xff;
+  ExpectSameOutputBits(staged(held), want.output);
+  EXPECT_TRUE(staged(empty) != want.output);
+  EXPECT_TRUE(staged(loose) != want.output);
+  for (size_t i = 0; i < gate->bytes; ++i) gate->host[i] ^= 0xff;
+  ExpectSameOutputBits(staged(held), want.output);
+  ExpectSameOutputBits(staged(loose), want.output);
+  EXPECT_TRUE(staged(empty) != want.output);
+}
+
+// The staged launch captured into a CUDA graph
+// (cudaStreamCaptureModeThreadLocal) and replayed three times while the
+// activations and the routing (logits, or indices and weights) are rewritten
+// in place: every replay gives the bits of an eager launch over the arena in
+// device memory. The capture itself runs nothing (the stage stays empty), and
+// the stage's state, which the replays carry from one to the next, changes no
+// output.
+TEST(Int4BlockGemvTest, MoeStagedCapturedReplayBitExact) {
+  const RestoreMoeHiddenKernels restore;
+  constexpr int kExperts = 12;
+  struct Case {
+    int rows;
+    int top_k;
+    int model_dim;
+    int hidden_dim;
+    int gate;
+    int kind;  // DualExperts::Arena's
+    int expert_major;
+    int routing;
+    int renormalize;
+    int select_bf16_prob;
+    int rotation;
+    int32_t slots;
+    int32_t sticky;
+  };
+  const Case cases[] = {
+      // A decode step of INT4 experts: 64 input blocks, 512 hidden dims.
+      {1, 8, 2048, 512, 1, 0, 1, 1, 1, 0, 2, 8, 1},
+      // The same of centered INT2 experts, FP32 logits, more slots.
+      {1, 8, 2048, 512, 3, 3, 1, 2, 1, 1, 2, 12, 1},
+      // A verify step's rows, the routing given, a stage that is not sticky.
+      {4, 4, 1024, 96, 2, 1, 0, 0, 1, 0, 1, 6, 0},
+      {3, 2, 256, 64, 3, 2, 0, 1, 0, 0, 0, 5, 1},
+  };
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  uint64_t seed = 11000;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k
+                 << " model_dim=" << c.model_dim
+                 << " hidden_dim=" << c.hidden_dim << " kind=" << c.kind
+                 << " routing=" << c.routing << " rotation=" << c.rotation
+                 << " slots=" << c.slots << " sticky=" << c.sticky);
+    const LiteRtNvidiaMoeShape shape = {
+        c.rows,           c.top_k, kExperts, c.model_dim, c.hidden_dim, c.gate,
+        /*unique_rows=*/0};
+    const DualExperts experts(kExperts, c.model_dim, c.hidden_dim, ++seed);
+    const MappedExperts mapped(experts, kExperts, c.model_dim, c.hidden_dim,
+                               /*misalign=*/0);
+    DualInputs inputs(shape, /*rot_d=*/16, ++seed);
+    const LiteRtNvidiaMoeArena device =
+        inputs.Rotated(experts.Arena(c.kind, c.expert_major), c.rotation);
+    const LiteRtNvidiaMoeArena source = mapped.Remap(device);
+    const TestStage stage(shape, source, c.slots, c.sticky);
+    ASSERT_TRUE(stage.buffer);
+    ASSERT_TRUE(LiteRtNvidiaMoeStagedSupports(&shape, &source, &stage.stage));
+    // The graph's own workspace and output; the eager launches take the
+    // inputs'.
+    auto graph_workspace =
+        AllocateCuda(inputs.workspace_bytes + DualInputs::kGuard);
+    auto graph_output = AllocateCuda(inputs.OutputBytes());
+    ASSERT_TRUE(graph_workspace && graph_output);
+    // The capture is of a launch that has yet to ask the device anything.
+    LiteRtNvidiaResetMoeDualOccupancyForTest();
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t launched = LaunchStaged(
+        inputs, shape, source, stage.stage, c.routing, c.renormalize,
+        c.select_bf16_prob, graph_workspace.get(), graph_output.get(), stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(launched, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    uint64_t hits = ~0ULL;
+    uint64_t copies = ~0ULL;
+    stage.Counters(&hits, &copies);
+    EXPECT_EQ(hits, 0u);
+    EXPECT_EQ(copies, 0u);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    std::vector<uint16_t> previous;
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+      // The second replay changes the routing alone.
+      inputs.Rewrite(++seed, /*activations=*/replay != 1, /*routing=*/true);
+      const DualResult eager = inputs.Run(shape, device, c.routing,
+                                          c.renormalize, c.select_bf16_prob);
+      DualResult replayed;
+      inputs.Prepare(graph_workspace.get(), graph_output.get());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      inputs.Read(graph_workspace.get(), graph_output.get(), &replayed);
+      ExpectSameOutputBits(replayed.output, eager.output);
+      // The graph read what was rewritten.
+      EXPECT_TRUE(replayed.output != previous);
+      previous = replayed.output;
+    }
+    stage.Counters(&hits, &copies);
+    EXPECT_GT(copies, 0u);
+    stage.ExpectGuard();
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// What the staged launches refuse, each next to what they take: the caller
+// then runs the existing launch. A refused launch launches nothing, and the
+// existing launches go on refusing INT2 experts in host memory.
+TEST(Int4BlockGemvTest, MoeStagedRejectsWhatItDoesNotTake) {
+  constexpr int kExperts = 12;
+  constexpr int kTopK = 4;
+  constexpr int kSlots = 6;
+  constexpr int kModelDim = 256;
+  constexpr int kHiddenDim = 64;
+  const DualExperts experts(kExperts, kModelDim, kHiddenDim, 71);
+  const MappedExperts mapped(experts, kExperts, kModelDim, kHiddenDim,
+                             /*misalign=*/0);
+  const LiteRtNvidiaMoeShape shape = {2,
+                                      kTopK,
+                                      kExperts,
+                                      kModelDim,
+                                      kHiddenDim,
+                                      /*gate=*/1,
+                                      /*unique_rows=*/0};
+  const DualInputs inputs(shape, /*rot_d=*/16, 72);
+  const LiteRtNvidiaMoeArena device_int4 = experts.Arena(0, 1);
+  const LiteRtNvidiaMoeArena device_int2 = experts.Arena(3, 1);
+  const LiteRtNvidiaMoeArena int4 = mapped.Remap(device_int4);
+  const LiteRtNvidiaMoeArena int4_halves = mapped.Remap(experts.Arena(1, 1));
+  const LiteRtNvidiaMoeArena int2 = mapped.Remap(device_int2);
+
+  // The bytes of a stage: the header and the pieces, each a multiple of 256
+  // bytes. They do not depend on the rows.
+  const auto round = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  const size_t product = static_cast<size_t>(kHiddenDim) * kModelDim;
+  const size_t maxima =
+      2 * round(kSlots * static_cast<size_t>(kHiddenDim) * 2) +
+      round(kSlots * static_cast<size_t>(kModelDim) * 2);
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&shape, &int4, kSlots),
+            4096 + 3 * round(kSlots * product / 2) +
+                3 * round(kSlots * product / 32) + maxima);
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&shape, &int4_halves, kSlots),
+            4096 + 3 * round(kSlots * product / 2) +
+                3 * round(kSlots * product / 32 * 2));
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&shape, &int2, kSlots),
+            4096 + 3 * round(kSlots * product / 4) +
+                3 * round(kSlots * product / 32) + maxima);
+  LiteRtNvidiaMoeShape prefill = shape;
+  prefill.rows = 1000;
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&prefill, &int4, kSlots),
+            LiteRtNvidiaMoeStageBytes(&shape, &int4, kSlots));
+  LiteRtNvidiaMoeShape many = shape;
+  many.experts = 80;
+  EXPECT_GT(LiteRtNvidiaMoeStageBytes(&many, &int4, 64), 0u);
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&many, &int4, 65), 0u);
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&shape, &int4, kTopK - 1), 0u);
+  EXPECT_GT(LiteRtNvidiaMoeStageBytes(&shape, &int4, kTopK), 0u);
+  EXPECT_GT(LiteRtNvidiaMoeStageBytes(&shape, &int4, kExperts), 0u);
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&shape, &int4, kExperts + 1), 0u);
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(nullptr, &int4, kSlots), 0u);
+  EXPECT_EQ(LiteRtNvidiaMoeStageBytes(&shape, nullptr, kSlots), 0u);
+
+  // What is taken: both codes, through stages of their own.
+  const TestStage taken_int4(shape, int4, kSlots, /*sticky=*/1);
+  const TestStage taken_int2(shape, int2, kSlots, /*sticky=*/1);
+  ASSERT_TRUE(taken_int4.buffer && taken_int2.buffer);
+  ASSERT_TRUE(LiteRtNvidiaMoeStagedSupports(&shape, &int4, &taken_int4.stage));
+  ASSERT_TRUE(LiteRtNvidiaMoeStagedSupports(&shape, &int2, &taken_int2.stage));
+  ExpectSameOutputBits(
+      RunStaged(inputs, shape, int4, taken_int4, /*routing=*/0, 1, 0).output,
+      inputs.Run(shape, device_int4, /*routing=*/0, 1, 0).output);
+  ExpectSameOutputBits(
+      RunStaged(inputs, shape, int2, taken_int2, /*routing=*/1, 1, 0).output,
+      inputs.Run(shape, device_int2, /*routing=*/1, 1, 0).output);
+
+  // What is refused, over a stage that then holds what it held: nothing.
+  const TestStage untouched(shape, int4, kSlots, /*sticky=*/1);
+  ASSERT_TRUE(untouched.buffer);
+  const void* const activation = inputs.d_activation.get();
+  const auto* const indices =
+      static_cast<const int32_t*>(inputs.d_indices.get());
+  const auto* const weights = static_cast<const float*>(inputs.d_weights.get());
+  const auto* const scale =
+      static_cast<const float*>(inputs.d_expert_scale.get());
+  const void* const logits = inputs.d_logits_bf16.get();
+  void* const workspace = inputs.d_workspace.get();
+  void* const output = inputs.d_output.get();
+  const int32_t stride = inputs.LogitsStride();
+  const auto launch = [&](const LiteRtNvidiaMoeShape* s,
+                          const LiteRtNvidiaMoeArena* a,
+                          const LiteRtNvidiaMoeStage* stage) {
+    return LiteRtNvidiaLaunchMoeInt4BlockStaged(s, a, stage, activation,
+                                                indices, weights, scale,
+                                                workspace, output, nullptr);
+  };
+  const auto launch_logits = [&](const LiteRtNvidiaMoeShape* s,
+                                 const LiteRtNvidiaMoeArena* a,
+                                 const LiteRtNvidiaMoeStage* stage) {
+    return LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
+        s, a, stage, activation, logits, DualInputs::kLogitsOffset, stride, 1,
+        0, /*logits_fp32=*/0, scale, workspace, output, nullptr);
+  };
+  const auto refused = [&](const char* what, const LiteRtNvidiaMoeShape* s,
+                           const LiteRtNvidiaMoeArena* a,
+                           const LiteRtNvidiaMoeStage* stage) {
+    SCOPED_TRACE(what);
+    EXPECT_FALSE(LiteRtNvidiaMoeStagedSupports(s, a, stage));
+    EXPECT_EQ(launch(s, a, stage), cudaErrorInvalidValue);
+    EXPECT_EQ(launch_logits(s, a, stage), cudaErrorInvalidValue);
+  };
+  const LiteRtNvidiaMoeStage* const stage = &untouched.stage;
+  const auto with_slots = [&](int32_t slots) {
+    LiteRtNvidiaMoeStage other = untouched.stage;
+    other.slots = slots;
+    return other;
+  };
+
+  refused("no shape", nullptr, &int4, stage);
+  refused("no arena", &shape, nullptr, stage);
+  refused("no stage", &shape, &int4, nullptr);
+  {
+    LiteRtNvidiaMoeShape s = shape;
+    s.rows = kLiteRtNvidiaInt4BlockGemvMaxRows + 1;
+    refused("a prefill's rows", &s, &int4, stage);
+    s.rows = kLiteRtNvidiaInt4BlockGemvMaxRows;
+    EXPECT_TRUE(LiteRtNvidiaMoeStagedSupports(&s, &int4, stage));
+    s = shape;
+    s.top_k = 33;
+    refused("top_k past 32", &s, &int4, stage);
+    s = shape;
+    s.hidden_dim = 48;
+    refused("a hidden dim that is no multiple of 32", &s, &int4, stage);
+  }
+  {
+    LiteRtNvidiaMoeStage other = untouched.stage;
+    other.buffer = nullptr;
+    refused("no buffer", &shape, &int4, &other);
+    other.buffer = static_cast<char*>(untouched.stage.buffer) + 16;
+    refused("a buffer that is not aligned to 256 bytes", &shape, &int4, &other);
+    other = with_slots(kTopK - 1);
+    refused("fewer slots than top_k", &shape, &int4, &other);
+    other = with_slots(kExperts + 1);
+    refused("more slots than experts", &shape, &int4, &other);
+    other = with_slots(65);
+    refused("more than 64 slots", &many, &int4, &other);
+    other = with_slots(64);
+    EXPECT_TRUE(LiteRtNvidiaMoeStagedSupports(&many, &int4, &other));
+    other = with_slots(kTopK);
+    EXPECT_TRUE(LiteRtNvidiaMoeStagedSupports(&shape, &int4, &other));
+  }
+  {
+    // A router or dense pieces: the fused launches', which are not staged.
+    LiteRtNvidiaMoeArena a = int4;
+    a.router = int4.gate;
+    refused("a router", &shape, &a, stage);
+    a = int4;
+    a.router_scales = int4.gate_scales;
+    refused("router scales", &shape, &a, stage);
+    a = int4;
+    a.dense_gate_up = int4.gate;
+    refused("a dense gate and up", &shape, &a, stage);
+    a = int4;
+    a.dense_gate_up_scales = int4.gate_scales;
+    refused("dense gate and up scales", &shape, &a, stage);
+    a = int4;
+    a.dense_down = int4.down;
+    refused("a dense down", &shape, &a, stage);
+    a = int4;
+    a.dense_down_scales = int4.down_scales;
+    refused("dense down scales", &shape, &a, stage);
+  }
+  {
+    // INT4 rows grouped by expert round as the tensor cores do. One row is
+    // not grouped, rotated rows are not, and INT2 rows are staged ungrouped.
+    LiteRtNvidiaMoeArena a = int4;
+    a.group_rows = 1;
+    refused("INT4 rows grouped by expert", &shape, &a, stage);
+    LiteRtNvidiaMoeShape one = shape;
+    one.rows = 1;
+    EXPECT_TRUE(LiteRtNvidiaMoeStagedSupports(&one, &a, stage));
+    const LiteRtNvidiaMoeArena rotated = inputs.Rotated(a, 2);
+    EXPECT_TRUE(LiteRtNvidiaMoeStagedSupports(&shape, &rotated, stage));
+    a = int2;
+    a.group_rows = 1;
+    EXPECT_TRUE(LiteRtNvidiaMoeStagedSupports(&shape, &a, &taken_int2.stage));
+  }
+  {
+    // Codes and scales no decode launch takes, and pieces that are missing.
+    LiteRtNvidiaMoeArena a = int2;
+    a.compact_scales = 0;
+    refused("INT2 without compact scales", &shape, &a, stage);
+    a = int2;
+    a.centered = 2;
+    refused("an INT2 mapping that is neither", &shape, &a, stage);
+    a = int4;
+    a.weight_bits = 3;
+    refused("codes of three bits", &shape, &a, stage);
+    a = int4;
+    a.centered = 1;
+    refused("centered INT4", &shape, &a, stage);
+    a = int4;
+    a.gate = nullptr;
+    refused("no gate weights", &shape, &a, stage);
+    a = int4;
+    a.down_scales = nullptr;
+    refused("no down scales", &shape, &a, stage);
+    a = int4;
+    a.up_scale_max = nullptr;
+    refused("compact scales without maxima", &shape, &a, stage);
+    a = inputs.Rotated(int4, 2);
+    a.hidden_rot_q2 = nullptr;
+    refused("a second rotation stage without the first", &shape, &a, stage);
+    a = inputs.Rotated(int4, 2);
+    a.hidden_rot_d = 48;
+    refused("a rotation block that does not divide the row", &shape, &a, stage);
+  }
+  // Arguments that are missing or do not fit.
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockStaged(&shape, &int4, stage, nullptr,
+                                                 indices, weights, scale,
+                                                 workspace, output, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockStaged(
+                &shape, &int4, stage, activation, nullptr, weights, scale,
+                workspace, output, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockStaged(
+                &shape, &int4, stage, activation, indices, nullptr, scale,
+                workspace, output, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockStaged(
+                &shape, &int4, stage, activation, indices, weights, nullptr,
+                workspace, output, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockStaged(
+                &shape, &int4, stage, activation, indices, weights, scale,
+                nullptr, output, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockStaged(
+                &shape, &int4, stage, activation, indices, weights, scale,
+                workspace, nullptr, nullptr),
+            cudaErrorInvalidValue);
+  const auto logits_launch = [&](const void* row_logits, int32_t offset,
+                                 int32_t row_stride) {
+    return LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
+        &shape, &int4, stage, activation, row_logits, offset, row_stride, 1, 0,
+        /*logits_fp32=*/0, scale, workspace, output, nullptr);
+  };
+  EXPECT_EQ(logits_launch(nullptr, DualInputs::kLogitsOffset, stride),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(logits_launch(logits, -1, stride), cudaErrorInvalidValue);
+  EXPECT_EQ(logits_launch(logits, 0, kExperts - 1), cudaErrorInvalidValue);
+  EXPECT_EQ(logits_launch(logits, stride - kExperts + 1, stride),
+            cudaErrorInvalidValue);
+  uint64_t hits = 0;
+  uint64_t copies = 0;
+  EXPECT_EQ(LiteRtNvidiaMoeStageCounters(nullptr, &hits, &copies),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaMoeStageCounters(stage, nullptr, &copies),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaMoeStageCounters(stage, &hits, nullptr),
+            cudaErrorInvalidValue);
+
+  // Nothing was launched: the stage is as it was filled, and no error is
+  // left behind.
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  std::vector<uint8_t> front(untouched.bytes, 0xff);
+  ASSERT_EQ(cudaMemcpy(front.data(), untouched.buffer.get(), front.size(),
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(std::count(front.begin(), front.end(), 0),
+            static_cast<std::ptrdiff_t>(front.size()));
+  untouched.ExpectGuard();
+
+  // The existing launches refuse INT2 experts in host memory as before.
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4Block(&shape, &int2, activation, indices,
+                                           weights, scale, workspace, output,
+                                           nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(LiteRtNvidiaLaunchMoeInt4BlockLogits(
+                &shape, &int2, activation, logits, DualInputs::kLogitsOffset,
+                stride, 1, 0, scale, workspace, output, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
+// --- Prefill: the hidden rotation with the down GEMM's row scaling ----------
+
+// Restores the environment's choice of the rotation launches at scope exit.
+struct RestoreMoeRotationScaleFused {
+  ~RestoreMoeRotationScaleFused() {
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(-1);
+    LiteRtNvidiaSetMoeHiddenRotationFusedForTest(-1);
+    LiteRtNvidiaSetMoeHiddenRotationStagedForTest(-1);
+  }
+};
+
+// The nodes of the CUDA graph a launch of the inputs is captured into
+// (cudaStreamCaptureModeThreadLocal). The capture runs nothing.
+size_t CapturedNodes(const DualInputs& in, const LiteRtNvidiaMoeShape& shape,
+                     const LiteRtNvidiaMoeArena& arena, int routing,
+                     int renormalize, int select_bf16_prob,
+                     cudaStream_t stream) {
+  size_t nodes = 0;
+  EXPECT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  const cudaError_t launched =
+      in.Launch(shape, arena, routing, renormalize, select_bf16_prob,
+                in.d_workspace.get(), in.d_output.get(), stream);
+  cudaGraph_t graph = nullptr;
+  EXPECT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  EXPECT_EQ(launched, cudaSuccess);
+  if (graph != nullptr) {
+    EXPECT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  return nodes;
+}
+
+// A prefill whose rows are gathered on the fly rotates its hidden rows and
+// scales them for the down GEMM in one launch where the scaled rotation
+// takes them, with the bits of the two launches: INT4 experts with compact
+// and with FP16 scales, INT2 experts of both mappings, the routing given
+// (pairs of no expert among them) and from BF16 and FP32 logits, tiles of 64
+// and of 128 rows. That the one launch ran shows in the nodes of the launch's
+// graph, which are fewer than the two launches'. Where it does not take the
+// rows (a shape of the rotation's other kernel, one stage, rows gathered
+// ahead, a rotation matrix that is not aligned, the rotation's own two stages
+// as two launches) the nodes are the same, and so are the bits.
+TEST(Int4BlockGemvTest, MoePrefillRotationScaleFusedMatchesUnfusedBitForBit) {
+  const RestoreMoePrefillKernels restore_prefill;
+  const RestoreMoeRotationScaleFused restore;
+  constexpr int kExperts = 12;
+  // The shapes the tests below hold the scaled rotation to take, and not.
+  ASSERT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(512, 32));
+  ASSERT_TRUE(LiteRtNvidiaMoeHiddenRotationScaledSupports(128, 32));
+  ASSERT_FALSE(LiteRtNvidiaMoeHiddenRotationScaledSupports(704, 32));
+  struct Case {
+    int rows;
+    int top_k;
+    int model_dim;
+    int hidden_dim;
+    int rot_d;
+    int gate;
+    int kind;  // DualExperts::Arena's
+    int unique_rows;
+    int stages;
+    int routing;
+    int host_memory;
+    int misaligned_q2;   // q2 four bytes past an address aligned to 16
+    int rotation_fused;  // 0: the rotation's two stages as two launches
+    bool taken;          // by the scaled rotation, in a default environment
+  };
+  const Case cases[] = {
+      {130, 8, 128, 512, 32, 1, 0, 1, 2, 0, 0, 0, 1, true},
+      {9, 1, 64, 128, 32, 2, 1, 1, 2, 1, 0, 0, 1, true},
+      {1000, 4, 64, 128, 32, 3, 2, 1, 2, 2, 0, 0, 1, true},
+      {64, 8, 256, 512, 32, 1, 3, 1, 2, 1, 0, 0, 1, true},
+      {200, 2, 64, 128, 32, 2, 0, 1, 2, 0, 1, 0, 1, true},
+      {129, 3, 64, 512, 32, 3, 3, 1, 2, 2, 0, 0, 1, true},
+      // A shape of the rotation's other kernel.
+      {130, 4, 64, 704, 32, 1, 0, 1, 2, 0, 0, 0, 1, false},
+      // One stage.
+      {130, 4, 64, 512, 32, 2, 2, 1, 1, 1, 0, 0, 1, false},
+      // Rows gathered ahead of the GEMMs.
+      {130, 4, 64, 512, 32, 3, 1, 0, 2, 0, 0, 0, 1, false},
+      // A q2 that is not aligned to 16 bytes.
+      {130, 4, 64, 512, 32, 1, 3, 1, 2, 2, 0, 1, 1, false},
+      // The rotation's own stages as two launches, which round differently.
+      {130, 4, 64, 512, 32, 2, 0, 1, 2, 1, 0, 0, 0, false},
+  };
+  const bool default_environment =
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_SCALE_FUSED") == nullptr &&
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED") == nullptr &&
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_STAGED") == nullptr;
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  uint64_t seed = 13000;
+  int taken = 0;
+  int declined = 0;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k
+                 << " model_dim=" << c.model_dim
+                 << " hidden_dim=" << c.hidden_dim << " kind=" << c.kind
+                 << " unique_rows=" << c.unique_rows << " stages=" << c.stages
+                 << " routing=" << c.routing << " host_memory=" << c.host_memory
+                 << " misaligned_q2=" << c.misaligned_q2
+                 << " rotation_fused=" << c.rotation_fused);
+    const LiteRtNvidiaMoeShape shape = {c.rows,       c.top_k,      kExperts,
+                                        c.model_dim,  c.hidden_dim, c.gate,
+                                        c.unique_rows};
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    const DualExperts experts(kExperts, c.model_dim, c.hidden_dim, ++seed);
+    const DualInputs inputs(shape, c.rot_d, ++seed);
+    LiteRtNvidiaMoeArena arena =
+        inputs.Rotated(experts.Arena(c.kind, /*expert_major=*/1), c.stages);
+    arena.host_memory = c.host_memory;
+    const size_t q2_bytes =
+        static_cast<size_t>(c.rot_d) * c.rot_d * sizeof(float);
+    auto shifted_q2 = AllocateCuda(q2_bytes + 16);
+    ASSERT_TRUE(shifted_q2);
+    if (c.misaligned_q2 != 0) {
+      float* const q2 = reinterpret_cast<float*>(
+          static_cast<char*>(shifted_q2.get()) + sizeof(float));
+      ASSERT_EQ(cudaMemcpy(q2, arena.hidden_rot_q2, q2_bytes,
+                           cudaMemcpyDeviceToDevice),
+                cudaSuccess);
+      arena.hidden_rot_q2 = q2;
+    }
+    LiteRtNvidiaSetMoeHiddenRotationFusedForTest(c.rotation_fused != 0 ? -1
+                                                                       : 0);
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(0);
+    const size_t nodes_two = CapturedNodes(inputs, shape, arena, c.routing,
+                                           /*renormalize=*/1, 0, stream);
+    const DualResult two =
+        inputs.Run(shape, arena, c.routing, /*renormalize=*/1, 0);
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(1);
+    const size_t nodes_one = CapturedNodes(inputs, shape, arena, c.routing,
+                                           /*renormalize=*/1, 0, stream);
+    const DualResult one =
+        inputs.Run(shape, arena, c.routing, /*renormalize=*/1, 0);
+    ASSERT_GT(nodes_two, 0u);
+    ExpectSameOutputBits(one.output, two.output);
+    if (nodes_one < nodes_two) {
+      ++taken;
+    } else {
+      ++declined;
+      EXPECT_EQ(nodes_one, nodes_two);
+    }
+    if (default_environment) {
+      EXPECT_EQ(nodes_one < nodes_two, c.taken);
+      // On by default.
+      LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(-1);
+      EXPECT_EQ(CapturedNodes(inputs, shape, arena, c.routing,
+                              /*renormalize=*/1, 0, stream),
+                nodes_one);
+    }
+    LiteRtNvidiaSetMoeHiddenRotationFusedForTest(-1);
+  }
+  if (default_environment) {
+    EXPECT_GT(taken, 0);
+    EXPECT_GT(declined, 0);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// The prefill launch with one routing kernel, the scaled rotation and the
+// vectorized combine captured into a CUDA graph
+// (cudaStreamCaptureModeThreadLocal) and replayed three times while the
+// activations and the routing (logits, or indices and weights) are rewritten
+// in place: every replay gives the bits of an eager launch over the same
+// inputs, and of an eager launch with the three switches off. A prefill that
+// takes none of them replays likewise.
+TEST(Int4BlockGemvTest, MoePrefillCapturedReplayBitExact) {
+  const RestoreMoePrefillKernels restore_prefill;
+  const RestoreMoeRotationScaleFused restore;
+  constexpr int kExperts = 12;
+  constexpr int kRotD = 32;
+  struct Case {
+    int rows;
+    int top_k;
+    int model_dim;
+    int hidden_dim;
+    int gate;
+    int kind;  // DualExperts::Arena's
+    int unique_rows;
+    int stages;
+    int routing;
+    int renormalize;
+    int select_bf16_prob;
+    bool fused;  // the pipeline of the three switches
+  };
+  const Case cases[] = {
+      // INT4 experts routed from BF16 logits.
+      {130, 8, 128, 512, 1, 0, 1, 2, 1, 1, 0, true},
+      // Centered INT2 experts routed from FP32 logits, a chunk's rows.
+      {1024, 4, 64, 128, 3, 3, 1, 2, 2, 1, 1, true},
+      {64, 8, 256, 512, 2, 2, 1, 2, 1, 0, 0, true},
+      // Rows gathered ahead, one stage, the routing given: the launches
+      // before the switches.
+      {200, 4, 64, 512, 1, 1, 0, 1, 0, 1, 0, false},
+  };
+  const bool rotation_default =
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_FUSED") == nullptr &&
+      std::getenv("LITERT_NVIDIA_MOE_ROTATION_STAGED") == nullptr;
+  const auto set_switches = [](int32_t mode) {
+    LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(mode);
+    LiteRtNvidiaSetMoeCombineVectorOverrideForTest(mode);
+    LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(mode);
+  };
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  uint64_t seed = 15000;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k << " model_dim="
+                 << c.model_dim << " hidden_dim=" << c.hidden_dim
+                 << " kind=" << c.kind << " unique_rows=" << c.unique_rows
+                 << " stages=" << c.stages << " routing=" << c.routing);
+    const LiteRtNvidiaMoeShape shape = {c.rows,       c.top_k,      kExperts,
+                                        c.model_dim,  c.hidden_dim, c.gate,
+                                        c.unique_rows};
+    ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+    const DualExperts experts(kExperts, c.model_dim, c.hidden_dim, ++seed);
+    DualInputs inputs(shape, kRotD, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        inputs.Rotated(experts.Arena(c.kind, /*expert_major=*/1), c.stages);
+    const int32_t mode = c.fused ? 1 : 0;
+    // The graph's own workspace and output; the eager launches take the
+    // inputs'.
+    auto graph_workspace =
+        AllocateCuda(inputs.workspace_bytes + DualInputs::kGuard);
+    auto graph_output = AllocateCuda(inputs.OutputBytes());
+    ASSERT_TRUE(graph_workspace && graph_output);
+    set_switches(mode);
+    LiteRtNvidiaMoePrefillPlan plan = {};
+    ASSERT_TRUE(LiteRtNvidiaMoePrefillPlanForTest(
+        &shape, &arena, graph_workspace.get(), graph_output.get(), &plan));
+    EXPECT_EQ(plan.fused_route, mode);
+    EXPECT_EQ(plan.vector_combine, mode);
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t launched = inputs.Launch(
+        shape, arena, c.routing, c.renormalize, c.select_bf16_prob,
+        graph_workspace.get(), graph_output.get(), stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(launched, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    size_t nodes = 0;
+    ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &nodes), cudaSuccess);
+    if (c.fused) {
+      // The graph holds the one rotation launch (a node less than with the
+      // rotation and the scaling apart) and the one routing kernel (five
+      // nodes less than with the memset and the five kernels).
+      LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(0);
+      const size_t nodes_two_launches =
+          CapturedNodes(inputs, shape, arena, c.routing, c.renormalize,
+                        c.select_bf16_prob, stream);
+      LiteRtNvidiaSetMoeRotationScaleFusedOverrideForTest(1);
+      if (rotation_default) EXPECT_LT(nodes, nodes_two_launches);
+      LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(0);
+      const size_t nodes_five_kernels =
+          CapturedNodes(inputs, shape, arena, c.routing, c.renormalize,
+                        c.select_bf16_prob, stream);
+      LiteRtNvidiaSetMoePrefillFusedRouteOverrideForTest(1);
+      EXPECT_EQ(nodes + 5, nodes_five_kernels);
+    }
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    std::vector<uint16_t> previous;
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+      // The second replay changes the routing alone.
+      inputs.Rewrite(++seed, /*activations=*/replay != 1, /*routing=*/true);
+      const DualResult eager = inputs.Run(shape, arena, c.routing,
+                                          c.renormalize, c.select_bf16_prob);
+      set_switches(0);
+      const DualResult legacy = inputs.Run(shape, arena, c.routing,
+                                           c.renormalize, c.select_bf16_prob);
+      set_switches(mode);
+      DualResult replayed;
+      inputs.Prepare(graph_workspace.get(), graph_output.get());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      inputs.Read(graph_workspace.get(), graph_output.get(), &replayed);
+      ExpectSameOutputBits(replayed.output, eager.output);
+      ExpectSameOutputBits(replayed.output, legacy.output);
       // The graph read what was rewritten.
       EXPECT_TRUE(replayed.output != previous);
       previous = replayed.output;
