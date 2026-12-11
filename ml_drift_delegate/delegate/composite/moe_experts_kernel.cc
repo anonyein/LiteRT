@@ -492,11 +492,13 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
     const MoeScaleTensor* weight_scale,
     const ::ml_drift::GpuModelBuilder::TensorHandle* shared_weight_scale,
     int input_channels, int output_channels, int num_experts,
-    MoeExpertsAttributes::WeightType weight_type) {
+    MoeExpertsAttributes::WeightType weight_type, float weight_zero_point) {
   const ::ml_drift::OHWI weights_shape(output_channels, num_experts, 1,
                                        input_channels);
   ::ml_drift::WeightsDescription weights_desc =
-      weight_type == MoeExpertsAttributes::WeightType::kInt4
+      weight_type == MoeExpertsAttributes::WeightType::kInt2
+          ? model_builder->GetFullyConnectedInt2WeightsDesc(weights_shape)
+      : weight_type == MoeExpertsAttributes::WeightType::kInt4
           ? model_builder->GetFullyConnectedInt4WeightsDesc(weights_shape)
       : weight_type == MoeExpertsAttributes::WeightType::kInt8
           ? model_builder->GetFullyConnectedInt8WeightsDesc(weights_shape)
@@ -519,6 +521,25 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
     scale_handle_ptr = &scale_handle;
   }
 
+  ::ml_drift::GpuModelBuilder::TensorHandle zp_handle;
+  ::ml_drift::GpuModelBuilder::TensorHandle* zp_handle_ptr = nullptr;
+  // TODO(b/585390762): Plumb `scalar_zero_point` through
+  // `GpuModelBuilder::Weights` and
+  // `ReadScaleZeroPointBlock`/`ReadScaleZeroPointLinear` in
+  // `third_party/ml_drift` to avoid materializing a scale-shaped constant
+  // zero-point tensor per subgraph.
+  if (weight_zero_point != 0.0f && scale_handle_ptr != nullptr &&
+      weight_scale != nullptr) {
+    MoeScaleTensor zp_tensor;
+    zp_tensor.shape = weight_scale->shape;
+    zp_tensor.data.assign(zp_tensor.shape.DimensionsProduct(),
+                          weight_zero_point);
+    auto zp_desc = ::ml_drift::ScaleOrZeroPointToTensorDesc(
+        model_builder->gpu_info(), zp_tensor, src.tensor_desc.GetDataType());
+    zp_handle = model_builder->AddConstantTensor(std::move(zp_desc));
+    zp_handle_ptr = &zp_handle;
+  }
+
   ::ml_drift::GpuModelBuilder::Weights result;
   result.shape = weights_shape;
   result.desc = weights_desc;
@@ -530,17 +551,73 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
     // code path; the kernel indexes it by expert and block already.
     result.scale_zp_shape = weight_scale->shape;
   }
+  if (zp_handle_ptr != nullptr) {
+    result.zero_point = *zp_handle_ptr;
+  }
   if (IsPrepackedWeights(weights)) {
     result.weights = weights;
   } else {
     std::vector<::ml_drift::GpuModelBuilder::TensorHandle> converted_weights =
         model_builder->WeightsConversion(weights, ::ml_drift::Layout::kOHWI,
                                          result.desc, result.shape,
-                                         scale_handle_ptr,
-                                         /*weights_zero_point=*/nullptr);
+                                         scale_handle_ptr, zp_handle_ptr);
     result.weights = converted_weights[0];
   }
   return result;
+}
+
+absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ApplyHiddenRotation(
+    ::ml_drift::GpuModelBuilder* model_builder,
+    const ::ml_drift::GpuModelBuilder::TensorHandle& hidden,
+    const MoeScaleTensor* hidden_rot_q2, const MoeScaleTensor* hidden_rot_q1) {
+  if (hidden_rot_q2 == nullptr || hidden_rot_q2->empty()) {
+    return hidden;
+  }
+  const ::ml_drift::BHWC orig_shape = hidden.tensor_desc.GetBHWCShape();
+  const int64_t n =
+      static_cast<int64_t>(orig_shape.b) * orig_shape.h * orig_shape.w;
+  const int hidden_dim = orig_shape.c;
+  const int d = hidden_rot_q2->shape.o;
+  if (d <= 0 || hidden_dim % d != 0) {
+    return absl::InvalidArgumentError(
+        "MoE hidden_rot_q2 dimension must positively divide hidden_dim.");
+  }
+  const int m = hidden_dim / d;
+  const int64_t nm = n * m;
+  if (n > std::numeric_limits<int>::max() ||
+      nm > std::numeric_limits<int>::max()) {
+    return absl::InvalidArgumentError(
+        "MoE hidden rotation Stage 1 reshape width overflows 32-bit int.");
+  }
+  const bool has_q1 = hidden_rot_q1 != nullptr && !hidden_rot_q1->empty();
+  const int64_t nd = n * d;
+  if (has_q1 && nd > std::numeric_limits<int>::max()) {
+    return absl::InvalidArgumentError(
+        "MoE hidden rotation Stage 2 reshape width overflows 32-bit int.");
+  }
+
+  // Stage 1: intra-block X @ Q2 (`hidden_rot_q2` stores Q2^T in OHWI [d,1,1,d]).
+  auto x = MaybeReshape(model_builder, hidden,
+                        ::ml_drift::BHWC(1, 1, static_cast<int>(nm), d));
+  ::ml_drift::FullyConnectedAttributes q2_attr;
+  q2_attr.weights = *hidden_rot_q2;
+  x = model_builder->FullyConnected(x, q2_attr);
+
+  // Stage 2 (optional): cross-block Q1 @ X (`hidden_rot_q1` stores Q1 [m,1,1,m]).
+  if (has_q1) {
+    x = MaybeReshape(model_builder, x,
+                     ::ml_drift::BHWC(1, static_cast<int>(n), m, d));
+    x = model_builder->Transpose(x, ::ml_drift::BHWC(0, 1, 3, 2));
+    x = MaybeReshape(model_builder, x,
+                     ::ml_drift::BHWC(1, 1, static_cast<int>(nd), m));
+    ::ml_drift::FullyConnectedAttributes q1_attr;
+    q1_attr.weights = *hidden_rot_q1;
+    x = model_builder->FullyConnected(x, q1_attr);
+    x = MaybeReshape(model_builder, x,
+                     ::ml_drift::BHWC(1, static_cast<int>(n), d, m));
+    x = model_builder->Transpose(x, ::ml_drift::BHWC(0, 1, 3, 2));
+  }
+  return MaybeReshape(model_builder, x, orig_shape);
 }
 
 // `*_shared_scale` point at the block-scale tensors shared across subgraphs
@@ -560,10 +637,11 @@ absl::Status BuildMoeExpertsGpuGraph(
     const ::ml_drift::GpuModelBuilder::TensorHandle* gate_shared_scale,
     const ::ml_drift::GpuModelBuilder::TensorHandle* ff1_shared_scale,
     const ::ml_drift::GpuModelBuilder::TensorHandle* linear_shared_scale,
+    const MoeScaleTensor* hidden_rot_q2, const MoeScaleTensor* hidden_rot_q1,
     int model_dim, int hidden_dim, int num_experts, int num_active_experts,
     MoeExpertsAttributes::WeightType weight_type,
     MoeExpertsAttributes::Activation activation, float gate_softcap,
-    float up_softcap, ::ml_drift::ValueId output_id,
+    float up_softcap, float weight_zero_point, ::ml_drift::ValueId output_id,
     const ::ml_drift::BHWC& output_shape) {
   const ::ml_drift::BHWC src_shape = src.tensor_desc.GetBHWCShape();
   if (src_shape.b != 1) {
@@ -624,7 +702,7 @@ absl::Status BuildMoeExpertsGpuGraph(
       -> absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> {
     auto w = BuildExpertWeights(model_builder, input, weights_handle, scale_ptr,
                                 shared_scale, in_channels, out_channels,
-                                num_experts, weight_type);
+                                num_experts, weight_type, weight_zero_point);
     if (use_packed_groups) {
       return ::ml_drift::MakeConvWithPackedGroups(
           *model_builder, input, expert_params, w, num_active_experts);
@@ -671,6 +749,9 @@ absl::Status BuildMoeExpertsGpuGraph(
   } else {
     hidden = model_builder->Multiplication(ff1, gate);
   }
+  ABSL_ASSIGN_OR_RETURN(
+      hidden,
+      ApplyHiddenRotation(model_builder, hidden, hidden_rot_q2, hidden_rot_q1));
 
   ABSL_ASSIGN_OR_RETURN(
       auto expert_outputs,
@@ -851,10 +932,13 @@ absl::Status CreateMoeExpertsFromNode(
       model_builder, src, top_weights, top_indices, gate_weight, ff1_weight,
       linear_weight, per_expert_scale, gate_scale_ptr, ff1_scale_ptr,
       linear_scale_ptr, gate_shared_scale_ptr, ff1_shared_scale_ptr,
-      linear_shared_scale_ptr, attr.model_dim, attr.hidden_dim,
+      linear_shared_scale_ptr,
+      attr.hidden_rot_q2.has_value() ? &attr.hidden_rot_q2.value() : nullptr,
+      attr.hidden_rot_q1.has_value() ? &attr.hidden_rot_q1.value() : nullptr,
+      attr.model_dim, attr.hidden_dim,
       attr.num_experts, attr.num_active_experts, attr.weight_type,
-      attr.activation, attr.gate_softcap, attr.up_softcap, outputs[0]->id,
-      outputs[0]->tensor.shape);
+      attr.activation, attr.gate_softcap, attr.up_softcap,
+      attr.weight_zero_point, outputs[0]->id, outputs[0]->tensor.shape);
 }
 
 absl::Status CreateMoeExpertsFromIrOp(
@@ -867,7 +951,8 @@ absl::Status CreateMoeExpertsFromIrOp(
       std::any_cast<const ir::MoeExpertsAttributes&>(node.attr);
   const bool is_quantized =
       attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt8 ||
-      attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt4;
+      attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt4 ||
+      attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt2;
   const bool has_shared_scales = is_quantized && inputs.size() == 10;
   if ((inputs.size() != 7 && !has_shared_scales) || outputs.size() != 1) {
     return absl::InvalidArgumentError(
@@ -946,7 +1031,10 @@ absl::Status CreateMoeExpertsFromIrOp(
           ? MoeExpertsAttributes::WeightType::kInt8
           : (attr.weight_type == ir::MoeExpertsAttributes::WeightType::kInt4
                  ? MoeExpertsAttributes::WeightType::kInt4
-                 : MoeExpertsAttributes::WeightType::kFp32);
+                 : (attr.weight_type ==
+                            ir::MoeExpertsAttributes::WeightType::kInt2
+                        ? MoeExpertsAttributes::WeightType::kInt2
+                        : MoeExpertsAttributes::WeightType::kFp32));
   auto legacy_activation =
       attr.activation == ir::MoeExpertsAttributes::Activation::kSilu
           ? MoeExpertsAttributes::Activation::kSilu
@@ -956,10 +1044,13 @@ absl::Status CreateMoeExpertsFromIrOp(
       model_builder, src, top_weights, top_indices, gate_weight, ff1_weight,
       linear_weight, per_expert_scale, gate_scale_ptr, ff1_scale_ptr,
       linear_scale_ptr, gate_shared_scale_ptr, ff1_shared_scale_ptr,
-      linear_shared_scale_ptr, attr.model_dim, attr.hidden_dim,
+      linear_shared_scale_ptr,
+      attr.hidden_rot_q2.has_value() ? &attr.hidden_rot_q2.value() : nullptr,
+      attr.hidden_rot_q1.has_value() ? &attr.hidden_rot_q1.value() : nullptr,
+      attr.model_dim, attr.hidden_dim,
       attr.num_experts, attr.num_active_experts, legacy_weight_type,
-      legacy_activation, attr.gate_softcap, attr.up_softcap, outputs[0]->id,
-      outputs[0]->desc.GetBHWCShape());
+      legacy_activation, attr.gate_softcap, attr.up_softcap,
+      attr.weight_zero_point, outputs[0]->id, outputs[0]->desc.GetBHWCShape());
 }
 
 }  // namespace litert::ml_drift
