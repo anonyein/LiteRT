@@ -1053,6 +1053,7 @@ TEST(FusedGatedDeltaBlockTest,
 constexpr int32_t kRowsAuto = 0;
 constexpr int32_t kRowsOff = 1;
 constexpr int32_t kRowsOn = 2;
+constexpr int32_t kRowsAll = 3;
 
 // Restores the launch's own choice of its kernels at scope exit.
 struct RestoreRowsKernels {
@@ -1280,6 +1281,8 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
   shapes.push_back({40, 1, 2, 64, 288, 5, 1});
   shapes.push_back({33, 2, 2, 128, 544, 4, 0});
   shapes.push_back({19, 1, 3, 64, 416, 2, 1});
+  shapes.push_back({25, 1, 2, 128, 96, 6, 1});
+  shapes.push_back({25, 1, 2, 64, 64, 7, 0});
   // Prefill chunks that keep every row, of rows with values for every warp of
   // a block of those kernels: the outputs are rounded to BF16, and it takes
   // this many for the order of a row's sum of squares to show in them.
@@ -1336,20 +1339,42 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsMatchPerRowKernelsBitForBit) {
     ASSERT_TRUE(LiteRtNvidiaFusedGatedDeltaBlockSplitSupports(&sp));
     const FusedResults per_row = RunFused(sp, c, in_place, kRowsOff);
     const FusedResults rows = RunFused(sp, c, in_place, kRowsOn);
+    const FusedResults all_rows = RunFused(sp, c, in_place, kRowsAll);
     const FusedResults chosen = RunFused(sp, c, in_place, kRowsAuto);
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(rows, per_row));
+    ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(all_rows, per_row));
     ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(chosen, per_row));
     // Nor do the bits depend on the rows a warp takes: one, a count that
     // divides no chunk here, and more than the default.
     for (const int32_t segment : {1, 5, 32}) {
       SCOPED_TRACE(::testing::Message() << "segment=" << segment);
       LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(segment);
-      const FusedResults segmented = RunFused(sp, c, in_place, kRowsOn);
+      const FusedResults segmented = RunFused(sp, c, in_place, kRowsAll);
       LiteRtNvidiaSetGatedDeltaBlockRowsSegmentForTest(0);
       ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(segmented, per_row));
     }
     // A launch that computes something: not the values Upload left.
     EXPECT_NE(per_row.out, std::vector<uint16_t>(per_row.out.size(), 0x3c00u));
+  }
+  // Zero inputs with negative convolution weights: checks that unrolled
+  // register-window evaluation matches the runtime loop's signed-zero bits.
+  for (const int taps : {2, 4, 8}) {
+    for (const int silu : {0, 1}) {
+      const auto sp = MakeSplitParams(
+          /*tokens=*/24, /*kh=*/1, /*vh=*/2, /*dk=*/128, /*dv=*/64, taps, silu,
+          /*channels_last=*/silu, /*sigmoid_gate=*/0, /*conv_offset=*/0,
+          /*conv_tail=*/0, /*zba_offset=*/0, /*zba_tail=*/0);
+      FusedCase c = RandomFusedCase(sp, 1900 + 10 * taps + silu);
+      std::fill(c.conv_proj.begin(), c.conv_proj.end(), uint16_t{0});
+      std::fill(c.in.conv_state.begin(), c.in.conv_state.end(), 0.0f);
+      std::fill(c.in.conv_weight.begin(), c.in.conv_weight.end(), -1.5f);
+      SCOPED_TRACE(::testing::Message()
+                   << "zero_inputs taps=" << taps << " silu=" << silu);
+      const FusedResults per_row =
+          RunFused(sp, c, /*in_place=*/false, kRowsOff);
+      const FusedResults rows = RunFused(sp, c, /*in_place=*/false, kRowsOn);
+      ASSERT_NO_FATAL_FAILURE(ExpectSameFusedResults(rows, per_row));
+    }
   }
 }
 
@@ -1380,7 +1405,7 @@ TEST(FusedGatedDeltaBlockTest, RowsKernelsCaptureAsFourNodesAndReplay) {
   cudaStream_t stream = nullptr;
   ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
             cudaSuccess);
-  for (const int32_t rows_mode : {kRowsOn, kRowsOff}) {
+  for (const int32_t rows_mode : {kRowsAuto, kRowsOn, kRowsAll, kRowsOff}) {
     for (const cudaStreamCaptureMode capture_mode :
          {cudaStreamCaptureModeThreadLocal, cudaStreamCaptureModeGlobal}) {
       SCOPED_TRACE(::testing::Message()
