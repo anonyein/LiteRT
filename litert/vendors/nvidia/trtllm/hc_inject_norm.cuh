@@ -78,9 +78,28 @@ __device__ __forceinline__ float HcRound(float value) {
   return HcBf16ToFloat(HcFloatToBf16(value));
 }
 
+// How far an FP32 sigmoid is to be from the middle of two BF16 values, in FP32
+// units in the last place, for HcSigmoid to round it: many times the few
+// units its error is (the exponential's, the sum's, the quotient's, and the
+// rounding of the double precision one to FP32).
+constexpr uint32_t kHcSigmoidGuard = 64;
+
 // fl16(sigmoid(value)): the sigmoid in double precision, rounded once. Few
-// values a launch take it (a stream's inject logit, a row's gate logit).
+// values a launch take it (a stream's inject logit, a row's gate logit), and
+// most of those need no double precision: the FP32 sigmoid of a value within
+// [-64, 64] (where neither it nor its exponential is subnormal) that is
+// farther than kHcSigmoidGuard from the middle of two BF16 values rounds to
+// the BF16 value the double precision one does, since the two are much closer
+// to each other than that. The others (and a NaN) take double precision.
 __device__ __forceinline__ float HcSigmoid(float value) {
+  if (value >= -64.0f && value <= 64.0f) {
+    const float single = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-value)));
+    // The bits a BF16 drops: 0x8000 is the middle of two BF16 values.
+    const uint32_t low = __float_as_uint(single) & 0xffffu;
+    if (low - (0x8000u - kHcSigmoidGuard) > 2u * kHcSigmoidGuard) {
+      return HcRound(single);
+    }
+  }
   const double sigmoid = 1.0 / (1.0 + exp(-static_cast<double>(value)));
   return HcRound(static_cast<float>(sigmoid));
 }
@@ -161,6 +180,39 @@ __device__ __forceinline__ float HcSumLanes(
     total = __fadd_rn(total, group_sums[group]);
   }
   return total;
+}
+
+// HcSumLanes of kStreams streams at once, in every thread of a block of
+// kHcLanes threads (all of them calling), each a lane of every stream:
+// totals[c] is the sum of the lane sums of stream c, lane_sums[c] in the
+// thread of that lane, in the order of HcSumLanes, and the streams share one
+// barrier. `group_sums` is kStreams * kHcGroups floats of shared memory, which
+// the block must not write again before a barrier of its own.
+template <int kStreams>
+__device__ __forceinline__ void HcSumLanesMulti(
+    const float (&lane_sums)[kStreams], float* group_sums,
+    float (&totals)[kStreams]) {
+  const int lane = static_cast<int>(threadIdx.x) % kHcWarp;
+  const int warp = static_cast<int>(threadIdx.x) / kHcWarp;
+#pragma unroll
+  for (int c = 0; c < kStreams; ++c) {
+    float sum = lane_sums[c];
+#pragma unroll
+    for (int offset = kHcWarp / 2; offset > 0; offset >>= 1) {
+      sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, offset));
+    }
+    if (lane == 0) group_sums[c * kHcGroups + warp] = sum;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int c = 0; c < kStreams; ++c) {
+    float total = 0.0f;
+#pragma unroll
+    for (int group = 0; group < kHcGroups; ++group) {
+      total = __fadd_rn(total, group_sums[c * kHcGroups + group]);
+    }
+    totals[c] = total;
+  }
 }
 
 }  // namespace litert::nvidia::hc_inject_norm
