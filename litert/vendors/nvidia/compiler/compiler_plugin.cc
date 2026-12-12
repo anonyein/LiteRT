@@ -56,6 +56,7 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
@@ -90,7 +91,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 51;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 62;
 
 enum class PartitionPolicy {
   kDefault,
@@ -649,6 +650,7 @@ std::string BuildCompilerSdkVersion() {
       "CUDA_VISIBLE_DEVICES",
       // How the mixture-of-experts plugins of an engine take prefill's rows,
       // and with it the workspace they ask for (moe_plugin.h).
+      "LITERT_NVIDIA_MOE_POST_ARENA_HINT_NARROW",
       "LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS",
       "LITERT_NVIDIA_TENSORRT_ALLOW_TF32",
       "LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR",
@@ -670,18 +672,27 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_FOLD_INPUT_SCALE",
       "LITERT_NVIDIA_TENSORRT_FP16",
       "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS",
+      "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS",
       "LITERT_NVIDIA_TENSORRT_FUSE_GEMV_GROUPS",
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_ROUTER",
       "LITERT_NVIDIA_TENSORRT_FUSE_MOE_BLOCK",
       "LITERT_NVIDIA_TENSORRT_FUSE_GATED_DELTA_NET",
+      // =0: the cache updates of decode and verify steps as layers of their
+      // own, not written by the QkvNormRope plugin (tensorrt_graph_builder.cc,
+      // PlanFusedKvWrite). On by default, so it is here, always in the key,
+      // and not among the switches below: an engine built before the fusion
+      // must not be found under the default.
+      "LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE",
       "LITERT_NVIDIA_TENSORRT_FUSE_NORM_GEMV",
       "LITERT_NVIDIA_TENSORRT_FUSE_SWIGLU",
       "LITERT_NVIDIA_TENSORRT_GLOBAL_ATTENTION_PLUGIN",
+      "LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
       "LITERT_NVIDIA_TENSORRT_INT8_BLOCKWISE_GEMM",
       "LITERT_NVIDIA_TENSORRT_INT8_CUDA_GEMM",
       "LITERT_NVIDIA_TENSORRT_JIT_HANDLE",
-      // The most auxiliary streams an engine may use (2 when unset;
-      // tensorrt_graph_builder.cc).
+      // The most auxiliary streams an engine may use, for every engine
+      // without a variable of its kind (kSwitchEnvironmentVariables has
+      // those; aux_stream_policy.h).
       "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS",
       "LITERT_NVIDIA_TENSORRT_MAX_FC_WEIGHT_BYTES",
       "LITERT_NVIDIA_TENSORRT_MAX_FILL_BYTES",
@@ -789,6 +800,25 @@ std::string BuildCompilerSdkVersion() {
       // =0: lower multi-stream residual inject and grouped RMS norm subgraphs
       // as separate TensorRT ops instead of LiteRtNvidiaHcInjectNorm.
       "LITERT_NVIDIA_TENSORRT_FUSE_HC_INJECT_NORM",
+      // The most auxiliary streams of the engines of one kind (an integer in
+      // [0, 8], auto or -1; the raw value is in the key), and =0 for the 2
+      // every engine had before the table of defaults (aux_stream_policy.h).
+      litert::nvidia::kAuxStreamsPrefillVariable,
+      litert::nvidia::kAuxStreamsDecodeVariable,
+      litert::nvidia::kAuxStreamsVerifyVariable,
+      litert::nvidia::kAuxStreamsDrafterVariable,
+      litert::nvidia::kAdaptiveAuxStreamsVariable,
+      // =0: keep BF16 MoE router chain instead of FP32.
+      "LITERT_NVIDIA_TENSORRT_FP32_ROUTER",
+      // =0: keep unfused decode attention for blocks with relative-position
+      // bias and/or softmax sink logits.
+      "LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_DECODE_ATTENTION",
+      // =0: keep unfused prefill attention for depth-128 blocks with
+      // relative-position bias and/or softmax sink logits.
+      "LITERT_NVIDIA_TENSORRT_FUSE_SINK_REL_POS_PREFILL_ATTENTION",
+      // =0: materialize large low-rank fan-out BATCH_MATMULs upfront instead
+      // of computing single-slice consumers lazily.
+      "LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -798,6 +828,9 @@ std::string BuildCompilerSdkVersion() {
       configuration += '\n';
     }
   }
+  // The table of the per-engine auxiliary streams: nothing for its first
+  // version, whose engines are those built before it.
+  configuration += litert::nvidia::AuxStreamPolicyCacheKeyToken();
 
   int device = -1;
   cudaDeviceProp properties{};
@@ -2154,8 +2187,17 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   // LiteRT-LM binds in place, input and output one buffer) stays on the CPU:
   // the engine could write it while its other readers still read the input.
   bool has_hash = false;
+  bool has_l2_clip = false;
   for (const auto& op : graph.Ops()) {
     has_hash |= op.Code() == kLiteRtOpCodeTflBitwiseXor;
+    if (op.Code() == kLiteRtOpCodeShloComposite) {
+      const char* name = nullptr;
+      if (compiler_plugin->ctx->get_shlo_composite_op_name(op.Get(), &name) ==
+              kLiteRtStatusOk &&
+          name != nullptr && std::strcmp(name, "odml.l2_clip") == 0) {
+        has_l2_clip = true;
+      }
+    }
   }
   std::unordered_set<LiteRtTensor> graph_outputs;
   for (const auto& output : graph.Outputs()) graph_outputs.insert(output.Get());
@@ -2167,6 +2209,25 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
            IsHashOp(op) &&
            !(op.Code() == kLiteRtOpCodeTflGather &&
              graph_outputs.count(op.Outputs()[0].Get()) != 0);
+  };
+  // Subgraphs carrying odml.l2_clip (Inkling-2-Mini) use GATHER (relative
+  // position bias and MoE router bias), LOGICAL_OR (sliding mask and prefill
+  // valid-row mask) and EMBEDDING_LOOKUP (INT8 token table) inside the single
+  // transformer island. Gate them on odml.l2_clip so other models (e.g. Gemma
+  // 4 vision encoders holding GATHER and LOGICAL_OR) keep their partitions.
+  const auto l2_clip_graph_op = [&](const litert::compiler::Op& op) {
+    if (!has_l2_clip || policy != PartitionPolicy::kDefault ||
+        EnvEnableOpListIsSet()) {
+      return false;
+    }
+    switch (op.Code()) {
+      case kLiteRtOpCodeTflGather:
+      case kLiteRtOpCodeTflLogicalOr:
+      case kLiteRtOpCodeTflEmbeddingLookup:
+        return true;
+      default:
+        return false;
+    }
   };
   // The position preamble of a graph with QSA composites
   // (qsa_position_preamble.h): its table lookups and the SELECT and SIGN of
@@ -2187,7 +2248,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   for (const auto& op : graph.Ops()) {
     ++total_ops;
     const bool supported = litert::nvidia::IsTensorRtOpSupported(op);
-    const bool listed = IsPolicyAllowedOp(op, policy) || engine_hash_op(op);
+    const bool listed = IsPolicyAllowedOp(op, policy) || engine_hash_op(op) ||
+                        l2_clip_graph_op(op);
     const bool policy_allowed =
         listed || position_preamble.count(op.Get()) != 0;
     const bool env_disabled = IsEnvDisabledOp(op);

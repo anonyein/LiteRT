@@ -26,6 +26,8 @@
 namespace {
 
 std::atomic<int> tiled_attn_fast_mask{-1};
+std::atomic<int> tiled_attn_fast_block_mask{-1};
+std::atomic<int> tiled_attn_reg_stage{-1};
 
 bool TiledAttnFastMaskEnabled() {
   const int forced = tiled_attn_fast_mask.load(std::memory_order_relaxed);
@@ -35,6 +37,33 @@ bool TiledAttnFastMaskEnabled() {
   static const bool from_environment = [] {
     const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTN_FAST_MASK");
     return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+bool TiledAttnFastBlockMaskEnabled() {
+  const int forced = tiled_attn_fast_block_mask.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value =
+        std::getenv("LITERT_NVIDIA_TILED_ATTN_FAST_BLOCK_MASK");
+    return value == nullptr || value[0] == '\0' ||
+           !(value[0] == '0' && value[1] == '\0');
+  }();
+  return from_environment;
+}
+
+bool TiledAttnRegStageEnabled() {
+  const int forced = tiled_attn_reg_stage.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTN_REG_STAGE");
+    return value == nullptr || value[0] == '\0' ||
+           !(value[0] == '0' && value[1] == '\0');
   }();
   return from_environment;
 }
@@ -319,6 +348,106 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+// Faster FP16 block-bitmap reduction (gated by
+// LITERT_NVIDIA_TILED_ATTN_FAST_BLOCK_MASK): one thread per bitmap word (up to
+// kMaxBitmapWords = 512), 4-row batched coalesced loads, and register-bitmask
+// warp reduction instead of per-row shared-memory writes in the inner loop.
+// Output is bit-identical to BlockBitmapKernel with blind_bits == nullptr.
+constexpr int kFastBlockBitmapThreads = kMaxBitmapWords;
+constexpr int kFastBlockBitmapWarps = kFastBlockBitmapThreads / 32;
+static_assert(kFastBlockBitmapThreads == 512,
+              "FastBlockBitmapKernel expects one thread per bitmap word");
+
+__global__ void __launch_bounds__(kFastBlockBitmapThreads)
+    FastBlockBitmapKernel(const uint32_t* __restrict__ row_bits, int block_rows,
+                          int words, int tiles,
+                          uint32_t* __restrict__ block_bits) {
+  __shared__ uint32_t warp_seen[kFastBlockBitmapWarps][4];
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int first_row = blockIdx.x * block_rows;
+  const int row_words = block_rows >> 5;  // 2 (depth 512) or 4 (depth 256)
+
+  uint32_t any_word = 0u;
+  uint32_t all_word = 0xffffffffu;
+  uint32_t seen0 = 0u;
+  uint32_t seen1 = 0u;
+  uint32_t seen2 = 0u;
+  uint32_t seen3 = 0u;
+
+  if (tid < words) {
+    const size_t row_stride = static_cast<size_t>(2) * words;
+    const uint32_t* base =
+        row_bits + static_cast<size_t>(first_row) * row_stride + tid;
+    #pragma unroll 1
+    for (int rw = 0; rw < row_words; ++rw) {
+      uint32_t word_seen = 0u;
+      #pragma unroll 1
+      for (int sub = 0; sub < 32; sub += 4) {
+        const uint32_t a0 = base[0];
+        const uint32_t a1 = base[row_stride];
+        const uint32_t a2 = base[2 * row_stride];
+        const uint32_t a3 = base[3 * row_stride];
+        const uint32_t l0 = base[words];
+        const uint32_t l1 = base[row_stride + words];
+        const uint32_t l2 = base[2 * row_stride + words];
+        const uint32_t l3 = base[3 * row_stride + words];
+        any_word |= (a0 | a1 | a2 | a3);
+        all_word &= (l0 & l1 & l2 & l3);
+        const uint32_t bits4 = (a0 != 0u ? 1u : 0u) | (a1 != 0u ? 2u : 0u) |
+                               (a2 != 0u ? 4u : 0u) | (a3 != 0u ? 8u : 0u);
+        word_seen |= bits4 << sub;
+        base += 4 * row_stride;
+      }
+      if (rw == 0) {
+        seen0 = word_seen;
+      } else if (rw == 1) {
+        seen1 = word_seen;
+      } else if (rw == 2) {
+        seen2 = word_seen;
+      } else {
+        seen3 = word_seen;
+      }
+    }
+  }
+
+  auto reduce_seen = [&](uint32_t v, int k) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v |= __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    if (lane == 0) {
+      warp_seen[warp][k] = v;
+    }
+  };
+  reduce_seen(seen0, 0);
+  reduce_seen(seen1, 1);
+  reduce_seen(seen2, 2);
+  reduce_seen(seen3, 3);
+  __syncthreads();
+
+  if (tid >= words) return;
+
+  uint32_t any_blind = 0u;
+  for (int k = 0; k < row_words; ++k) {
+    uint32_t total = 0u;
+#pragma unroll
+    for (int w = 0; w < kFastBlockBitmapWarps; ++w) {
+      total |= warp_seen[w][k];
+    }
+    any_blind |= ~total;
+  }
+
+  uint32_t* out = block_bits + static_cast<size_t>(blockIdx.x) * 2 * words;
+  const bool blind = any_blind != 0u;
+  const int valid = min(max(tiles - tid * 32, 0), 32);
+  const uint32_t valid_bits =
+      valid == 32 ? 0xffffffffu : ((1u << valid) - 1u);
+  out[tid] = blind ? valid_bits : any_word;
+  out[words + tid] = blind ? 0u : all_word;
+}
+
 struct Sources {
   static constexpr bool kInt8 = false;
   static constexpr int kQuantBits = 0;
@@ -429,7 +558,8 @@ __device__ __forceinline__ void DequantizeNibbles(int lo, int hi, float scale,
 // INT8 sources (Int8Sources) stay quantized in the registers, half the bytes
 // of an FP16 tile, and are dequantized to FP16 on their way to shared memory;
 // so do the INT8 and INT4 caches and the INT8 new keys of QuantSources.
-template <typename QueryT, typename OutT, int kD, typename Src>
+template <typename QueryT, typename OutT, int kD, typename Src,
+          bool kRegStage = false>
 __global__ void __launch_bounds__(kThreads, 1)
     TiledAttentionKernel(const QueryT* __restrict__ q, Src src,
                          const bool* __restrict__ mask,
@@ -547,12 +677,32 @@ __global__ void __launch_bounds__(kThreads, 1)
   // of the values, which are stored as columns.
   constexpr int kInt8Vectors = G::kStageVectors / 2;
   constexpr int kInt8RowVectors = kD / 16;
-  int4 staged[Src::kInt8 ? kInt8Vectors : G::kStageVectors];
+  static_assert(!kRegStage || (!Src::kInt8 && Src::kQuantBits == 0),
+                "register staging applies to FP16 Sources only");
+  int4 staged[kRegStage ? 1 : (Src::kInt8 ? kInt8Vectors : G::kStageVectors)];
+  int staged_x[kRegStage ? G::kStageVectors : 1];
+  int staged_y[kRegStage ? G::kStageVectors : 1];
+  int staged_z[kRegStage ? G::kStageVectors : 1];
+  int staged_w[kRegStage ? G::kStageVectors : 1];
+  if constexpr (!Src::kInt8) {
+    static_cast<void>(kInt8RowVectors);
+  }
+  if constexpr (kRegStage) {
+    static_cast<void>(staged);
+  } else {
+    static_cast<void>(staged_x);
+    static_cast<void>(staged_y);
+    static_cast<void>(staged_z);
+    static_cast<void>(staged_w);
+  }
   // Quantized sources (QuantSources): whether the staged tile is one of new
   // keys, whose values are rows like their keys. A thread stages 16 dims of
   // a key (16 INT8 bytes, or 8 bytes of INT4), or 8 keys of two dims of the
   // values of the cache, which are stored as columns.
   bool staged_fresh = false;
+  if constexpr (Src::kQuantBits == 0) {
+    static_cast<void>(staged_fresh);
+  }
   auto load_tile = [&](bool values, int tile) {
     const int j0 = tile * kTile;
     if constexpr (Src::kQuantBits != 0) {
@@ -619,8 +769,17 @@ __global__ void __launch_bounds__(kThreads, 1)
       for (int j = 0; j < G::kStageVectors; ++j) {
         const int i = tid + j * kThreads;
         const int key = min(first + i / G::kVectorsPerRow, last);
-        staged[j] = reinterpret_cast<const int4*>(
-            base + static_cast<size_t>(key) * kD)[i % G::kVectorsPerRow];
+        if constexpr (kRegStage) {
+          const int4 loaded = reinterpret_cast<const int4*>(
+              base + static_cast<size_t>(key) * kD)[i % G::kVectorsPerRow];
+          staged_x[j] = loaded.x;
+          staged_y[j] = loaded.y;
+          staged_z[j] = loaded.z;
+          staged_w[j] = loaded.w;
+        } else {
+          staged[j] = reinterpret_cast<const int4*>(
+              base + static_cast<size_t>(key) * kD)[i % G::kVectorsPerRow];
+        }
       }
     }
   };
@@ -682,9 +841,16 @@ __global__ void __launch_bounds__(kThreads, 1)
 #pragma unroll
       for (int j = 0; j < G::kStageVectors; ++j) {
         const int i = tid + j * kThreads;
-        *reinterpret_cast<int4*>(cache_s +
-                                 (i / G::kVectorsPerRow) * G::kRowBytes +
-                                 (i % G::kVectorsPerRow) * 16) = staged[j];
+        if constexpr (kRegStage) {
+          *reinterpret_cast<int4*>(cache_s +
+                                   (i / G::kVectorsPerRow) * G::kRowBytes +
+                                   (i % G::kVectorsPerRow) * 16) =
+              make_int4(staged_x[j], staged_y[j], staged_z[j], staged_w[j]);
+        } else {
+          *reinterpret_cast<int4*>(cache_s +
+                                   (i / G::kVectorsPerRow) * G::kRowBytes +
+                                   (i % G::kVectorsPerRow) * 16) = staged[j];
+        }
       }
     }
   };
@@ -1185,18 +1351,44 @@ cudaError_t GetDeviceLimits(DeviceLimits* limits, int* out_device = nullptr) {
   cudaError_t status = cudaGetDevice(&device);
   if (status != cudaSuccess) return status;
   if (out_device != nullptr) *out_device = device;
-  status = cudaDeviceGetAttribute(&limits->multiprocessors,
+  static std::atomic<int> cached_state[kMaxDevices]{};
+  static std::atomic<int> cached_sms[kMaxDevices]{};
+  static std::atomic<int> cached_major[kMaxDevices]{};
+  static std::atomic<int> cached_smem[kMaxDevices]{};
+  const bool cacheable = device >= 0 && device < kMaxDevices;
+  if (cacheable && cached_state[device].load(std::memory_order_acquire) != 0) {
+    limits->multiprocessors =
+        cached_sms[device].load(std::memory_order_relaxed);
+    limits->major = cached_major[device].load(std::memory_order_relaxed);
+    limits->shared_memory_optin =
+        cached_smem[device].load(std::memory_order_relaxed);
+    return cudaSuccess;
+  }
+  DeviceLimits queried{};
+  status = cudaDeviceGetAttribute(&queried.multiprocessors,
                                   cudaDevAttrMultiProcessorCount, device);
   if (status != cudaSuccess) return status;
-  status = cudaDeviceGetAttribute(&limits->major,
+  status = cudaDeviceGetAttribute(&queried.major,
                                   cudaDevAttrComputeCapabilityMajor, device);
   if (status != cudaSuccess) return status;
-  return cudaDeviceGetAttribute(&limits->shared_memory_optin,
-                                cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                                device);
+  status = cudaDeviceGetAttribute(&queried.shared_memory_optin,
+                                  cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                  device);
+  if (status != cudaSuccess) return status;
+  if (cacheable) {
+    cached_sms[device].store(queried.multiprocessors,
+                             std::memory_order_relaxed);
+    cached_major[device].store(queried.major, std::memory_order_relaxed);
+    cached_smem[device].store(queried.shared_memory_optin,
+                              std::memory_order_relaxed);
+    cached_state[device].store(1, std::memory_order_release);
+  }
+  *limits = queried;
+  return cudaSuccess;
 }
 
-template <typename QueryT, typename OutT, int kD, typename Src>
+template <typename QueryT, typename OutT, int kD, typename Src,
+          bool kRegStage = false>
 cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
                          const QueryT* q, const Src& src, const bool* mask,
                          const uint32_t* block_bits, float fill, int splits,
@@ -1211,7 +1403,7 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
     const bool swapped =
         cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
     const cudaError_t status = cudaFuncSetAttribute(
-        TiledAttentionKernel<QueryT, OutT, kD, Src>,
+        TiledAttentionKernel<QueryT, OutT, kD, Src, kRegStage>,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(G::kBytes));
     if (swapped) {
@@ -1223,7 +1415,7 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
     }
   }
   const int blocks = shape.heads * (shape.rows / G::kRows);
-  TiledAttentionKernel<QueryT, OutT, kD, Src>
+  TiledAttentionKernel<QueryT, OutT, kD, Src, kRegStage>
       <<<dim3(splits, blocks), kThreads, G::kBytes, stream>>>(
           q, src, mask, block_bits, shape.mask_rows, shape.rows, fill, ws_acc,
           ws_m, ws_l, out);
@@ -1270,21 +1462,37 @@ cudaError_t Launch(const LiteRtNvidiaAttentionShape& shape, const T* q,
     status = LaunchRowBitmap(mask, seq, shape.mask_rows, words, row_bits,
                              stream);
     if (status != cudaSuccess) return status;
-    BlockBitmapKernel<<<shape.mask_rows / block_rows, kThreads, 0, stream>>>(
-        row_bits, block_rows, words, Tiles(shape), block_bits,
-        /*blind_bits=*/nullptr);
+    if (TiledAttnFastBlockMaskEnabled()) {
+      FastBlockBitmapKernel<<<shape.mask_rows / block_rows,
+                              kFastBlockBitmapThreads, 0, stream>>>(
+          row_bits, block_rows, words, Tiles(shape), block_bits);
+    } else {
+      BlockBitmapKernel<<<shape.mask_rows / block_rows, kThreads, 0, stream>>>(
+          row_bits, block_rows, words, Tiles(shape), block_bits,
+          /*blind_bits=*/nullptr);
+    }
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
   } else {
     block_bits = nullptr;
   }
+  const bool reg_stage = TiledAttnRegStageEnabled();
   if (shape.depth == 512) {
-    return LaunchBlocks<T, T, 512>(shape, device, q, src, mask, block_bits,
-                                   fill, splits, ws_acc, ws_m, ws_l, out,
-                                   stream);
+    return reg_stage
+               ? LaunchBlocks<T, T, 512, Sources, /*kRegStage=*/true>(
+                     shape, device, q, src, mask, block_bits, fill, splits,
+                     ws_acc, ws_m, ws_l, out, stream)
+               : LaunchBlocks<T, T, 512, Sources, /*kRegStage=*/false>(
+                     shape, device, q, src, mask, block_bits, fill, splits,
+                     ws_acc, ws_m, ws_l, out, stream);
   }
-  return LaunchBlocks<T, T, 256>(shape, device, q, src, mask, block_bits, fill,
-                                 splits, ws_acc, ws_m, ws_l, out, stream);
+  return reg_stage
+             ? LaunchBlocks<T, T, 256, Sources, /*kRegStage=*/true>(
+                   shape, device, q, src, mask, block_bits, fill, splits,
+                   ws_acc, ws_m, ws_l, out, stream)
+             : LaunchBlocks<T, T, 256, Sources, /*kRegStage=*/false>(
+                   shape, device, q, src, mask, block_bits, fill, splits,
+                   ws_acc, ws_m, ws_l, out, stream);
 }
 
 // The INT8 shapes of a whole prompt chunk fill the device with one split, and
@@ -1588,4 +1796,20 @@ extern "C" cudaError_t LiteRtNvidiaLaunchTiledQuantAttention(
 
 extern "C" void LiteRtNvidiaSetTiledAttnFastMask(int32_t enabled) {
   tiled_attn_fast_mask.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetTiledAttnFastBlockMask(int32_t enabled) {
+  tiled_attn_fast_block_mask.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" bool LiteRtNvidiaTiledAttnFastBlockMaskEnabled() {
+  return TiledAttnFastBlockMaskEnabled();
+}
+
+extern "C" void LiteRtNvidiaSetTiledAttnRegStage(int32_t enabled) {
+  tiled_attn_reg_stage.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled() {
+  return TiledAttnRegStageEnabled();
 }

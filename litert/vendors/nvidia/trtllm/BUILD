@@ -34,6 +34,7 @@ exports_files(
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
+        "bias_attention.cu",
         "concat_last_axis.cu",
         "decode_attention.cu",
         "gated_delta.cu",
@@ -547,6 +548,28 @@ cc_test(
 cc_test(
     name = "decode_attention_benchmark_test",
     srcs = ["decode_attention_benchmark_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "decode_attention_test",
+    srcs = ["decode_attention_test.cc"],
     tags = [
         "exclusive",
         "manual",

@@ -460,6 +460,89 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
   }
 }
 
+// Subgraphs carrying odml.l2_clip admit GATHER, LOGICAL_OR, and
+// EMBEDDING_LOOKUP under the default policy; graphs without odml.l2_clip keep
+// leaving them on CPU so existing models' partitions do not change.
+TEST_F(CompilerAotTest, DefaultPolicyGatesL2ClipGraphOpsOnL2ClipComposite) {
+  using litert::nvidia::quant_test::Graph;
+  auto build = [](bool with_l2_clip) {
+    Graph graph;
+    constexpr int kRows = 16;
+    constexpr int kCols = 64;
+    constexpr int kSteps = 64;
+    const auto f32 = kLiteRtElementTypeFloat32;
+    const auto i32 = kLiteRtElementTypeInt32;
+    const auto b1 = kLiteRtElementTypeBool;
+    if (with_l2_clip) {
+      auto& x = graph.Input("l2_x", f32, {1, 1, 8, 128});
+      auto& y = graph.Tensor("l2_y", f32, {1, 1, 8, 128});
+      graph.Composite(
+          "odml.l2_clip",
+          [](flexbuffers::Builder* b) { b->Float("threshold", 8.0f); }, {&x},
+          {&y});
+      graph.Output(y);
+    }
+    auto& ids = graph.Input("ids", i32, {kSteps});
+    auto& emb_table =
+        graph.Zeros("emb_table", kLiteRtElementTypeInt8, {kRows, kCols},
+                    static_cast<size_t>(kRows) * kCols);
+    std::vector<float> scales(kRows, 0.25f);
+    std::vector<int64_t> zps(kRows, 0);
+    emb_table.SetQarams(MakePerChannelQuantization(
+        scales, zps, /*quantized_dim=*/0, emb_table));
+    auto& emb_out = graph.Tensor("emb_out", f32, {kSteps, kCols});
+    graph.Op(kLiteRtOpCodeTflEmbeddingLookup, {&ids, &emb_table}, {&emb_out});
+
+    auto& b_a = graph.Input("b_a", b1, {1, kSteps});
+    auto& b_b = graph.Input("b_b", b1, {1, kSteps});
+    auto& b_or = graph.Tensor("b_or", b1, {1, kSteps});
+    graph.Op(kLiteRtOpCodeTflLogicalOr, {&b_a, &b_b}, {&b_or});
+    graph.Output(b_or);
+
+    auto& g_table = graph.Zeros("g_table", f32, {kRows, kCols},
+                                static_cast<size_t>(kRows) * kCols * 4);
+    auto* cur = &graph.Tensor("g_out", f32, {kSteps, kCols});
+    auto& gather = graph.Op(kLiteRtOpCodeTflGather, {&g_table, &ids}, {cur});
+    tflite::GatherOptionsT g_opts;
+    g_opts.axis = 0;
+    g_opts.batch_dims = 0;
+    tflite::BuiltinOptionsUnion g_union;
+    g_union.Set(std::move(g_opts));
+    litert::internal::SetTflOptions(gather, std::move(g_union));
+
+    // Anchor with 8 EXPs (>= MinPartitionOps and >= MinPartitionOutputBytes).
+    auto& sum0 = graph.Tensor("sum0", f32, {kSteps, kCols});
+    auto& add = graph.Op(kLiteRtOpCodeTflAdd, {&emb_out, cur}, {&sum0});
+    tflite::AddOptionsT add_opts;
+    add_opts.fused_activation_function = tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion add_union;
+    add_union.Set(std::move(add_opts));
+    litert::internal::SetTflOptions(add, std::move(add_union));
+    cur = &sum0;
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {kSteps, kCols});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {cur}, {&next});
+      tflite::BuiltinOptionsUnion exp_opts;
+      exp_opts.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_opts));
+      cur = &next;
+    }
+    graph.Output(*cur);
+    return graph;
+  };
+
+  Graph without_clip = build(/*with_l2_clip=*/false);
+  // Only ADD + 8 EXPs (9 ops); EMBEDDING_LOOKUP, LOGICAL_OR, GATHER stay out.
+  EXPECT_EQ(SelectedOps(without_clip.Get(), /*policy=*/nullptr), 9);
+
+  Graph with_clip = build(/*with_l2_clip=*/true);
+  // odml.l2_clip + EMBEDDING_LOOKUP + LOGICAL_OR + GATHER + ADD + 8 EXPs = 13.
+  EXPECT_EQ(SelectedOps(with_clip.Get(), /*policy=*/nullptr), 13u);
+  // Named policies remain unaffected (l2_clip alone is below the small-island
+  // threshold, leaving ADD + 8 EXPs = 9).
+  EXPECT_EQ(SelectedOps(with_clip.Get(), "qwen3_5"), 9);
+}
+
 TEST_F(CompilerAotTest, NonAotStillSharesOneWeightStoreAcrossEngines) {
   ScopedTestEnv aot_cache_dir("LITERT_NVIDIA_TENSORRT_AOT_CACHE_DIR", nullptr);
   ScopedTestEnv shared_weights("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
@@ -803,6 +886,143 @@ TEST_F(CompilerAotTest, TheLocalKvFastWriteSwitchIsPartOfTheCacheKey) {
   EXPECT_NE(unset, disabled);
 }
 
+TEST_F(CompilerAotTest, TheFuseKvWriteSwitchIsPartOfTheCacheKey) {
+  // LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE=0 keeps the cache updates of decode
+  // and verify engines as layers of their own: an engine compiled under one
+  // setting must not be found under the other.
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_FUSE_KV_WRITE";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(setenv(name, "1", 1), 0);
+  const std::string enabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+  EXPECT_NE(enabled, disabled);
+}
+
+TEST_F(CompilerAotTest, ThePerEngineAuxStreamSwitchesArePartOfTheCacheKey) {
+  // Each variable changes the engines of its kind (aux_stream_policy.h), by
+  // its value: an engine compiled under one value must not be found under
+  // another, nor under another variable's.
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const std::vector<const char*> names = {
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_PREFILL",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_DECODE",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_VERIFY",
+      "LITERT_NVIDIA_TENSORRT_MAX_AUX_STREAMS_DRAFTER",
+      "LITERT_NVIDIA_TENSORRT_ADAPTIVE_AUX_STREAMS",
+  };
+  for (const char* name : names) {
+    ASSERT_EQ(unsetenv(name), 0);
+  }
+  const std::string unset = sdk_version();
+  EXPECT_FALSE(unset.empty());
+  // Nothing set: the key does not depend on when it is computed.
+  EXPECT_EQ(unset, sdk_version());
+
+  // Every (variable, value) has a key of its own.
+  std::vector<std::string> keys = {unset};
+  std::vector<std::string> labels = {"unset"};
+  for (const char* name : names) {
+    for (const char* value : {"0", "1", "3", "auto", "-1"}) {
+      ASSERT_EQ(setenv(name, value, 1), 0);
+      keys.push_back(sdk_version());
+      labels.push_back(std::string(name) + "=" + value);
+    }
+    ASSERT_EQ(unsetenv(name), 0);
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    EXPECT_FALSE(keys[i].empty()) << labels[i];
+    for (size_t j = i + 1; j < keys.size(); ++j) {
+      EXPECT_NE(keys[i], keys[j]) << labels[i] << " vs " << labels[j];
+    }
+  }
+  // And with them unset again, the key is the one from before.
+  EXPECT_EQ(unset, sdk_version());
+}
+
+TEST_F(CompilerAotTest,
+       TheAttentionAndMoePostArenaHintSwitchesArePartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  for (const char* name : {
+           "LITERT_NVIDIA_MOE_POST_ARENA_HINT_NARROW",
+           "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS",
+           "LITERT_NVIDIA_TENSORRT_GLOBAL_DECODE_TOKENS",
+       }) {
+    SCOPED_TRACE(name);
+    ScopedTestEnv unset_guard(name, nullptr);
+    const std::string unset = sdk_version();
+    ScopedTestEnv disabled_guard(name, "0");
+    const std::string disabled = sdk_version();
+    EXPECT_FALSE(unset.empty());
+    EXPECT_NE(unset, disabled);
+  }
+}
+
+TEST_F(CompilerAotTest, TheLazySliceFanoutBmmSwitchIsPartOfTheCacheKey) {
+  const auto sdk_version = [&]() -> std::string {
+    LiteRtCompilerPlugin plugin = nullptr;
+    EXPECT_EQ(api_->create_compiler_plugin(LrtGetCompilerContext(), &plugin,
+                                           nullptr, nullptr),
+              kLiteRtStatusOk);
+    if (plugin == nullptr) return "";
+    const char* sdk = nullptr;
+    EXPECT_EQ(api_->get_compiler_plugin_sdk_version(plugin, &sdk),
+              kLiteRtStatusOk);
+    std::string version = sdk == nullptr ? "" : sdk;
+    api_->destroy_compiler_plugin(plugin);
+    return version;
+  };
+  const char* const name = "LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM";
+  ASSERT_EQ(unsetenv(name), 0);
+  const std::string unset = sdk_version();
+  ASSERT_EQ(setenv(name, "0", 1), 0);
+  const std::string disabled = sdk_version();
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_FALSE(unset.empty());
+  EXPECT_NE(unset, disabled);
+}
 TEST_F(CompilerAotTest, ReadOnlyValueCacheOptionsAreCanonicalAndValidated) {
   std::vector<std::string> sdk_versions;
   for (const auto& names : std::vector<std::vector<std::string>>{

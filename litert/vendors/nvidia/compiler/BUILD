@@ -902,6 +902,26 @@ cc_test(
     ],
 )
 
+# Serialization, validation, and backward-compatibility tests for MoePlugin:
+# needs no GPU or TensorRT-RTX shared library.
+cc_test(
+    name = "moe_plugin_serialization_test",
+    srcs = ["moe_plugin_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
 cc_library(
     name = "quant_attention_plugin",
     srcs = ["quant_attention_plugin.cc"],
@@ -996,6 +1016,24 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
         "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+cc_test(
+    name = "decode_attention_plugin_serialization_test",
+    srcs = ["decode_attention_plugin_serialization_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":decode_attention_plugin",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
     ],
 )
 
@@ -1162,6 +1200,22 @@ cc_test(
     srcs = ["tracked_ops_log_test.cc"],
     deps = [
         ":tracked_ops_log",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The most auxiliary streams an engine may use, chosen per engine: the engine
+# kinds, the variables and their precedence, and the table of defaults.
+cc_library(
+    name = "aux_stream_policy",
+    hdrs = ["aux_stream_policy.h"],
+)
+
+cc_test(
+    name = "aux_stream_policy_test",
+    srcs = ["aux_stream_policy_test.cc"],
+    deps = [
+        ":aux_stream_policy",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1517,6 +1571,7 @@ cc_library(
         "rotated_linear_lowering.inc",
     ],
     deps = [
+        ":aux_stream_policy",
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
@@ -1807,6 +1862,7 @@ litert_dynamic_lib(
         "//litert:litert_friends",
     ],
     deps = [
+        ":aux_stream_policy",
         ":decomposition_source",
         ":qsa_position_preamble",
         ":tensorrt_graph_builder",
