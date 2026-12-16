@@ -426,9 +426,6 @@ WEBGPU_BASE_DONT_REGISTER = [
     "6d",
     "7d",
     "8d",
-    # TODO(b/481055324): Remove once ML Drift padding kernel supports unit-batch
-    # (dim0 == 1) padded to > 1.
-    "Pad.*[(][1-4]d_f(16|32)<1[x>].*->[(][1-4]d_f(16|32)<(?!1[x>])",
     "Swiglu.*3d_f(16|32)<(?!1x)",  # WebGPU accelerator does not support SwiGLU with batch > 1
     "QkvNormRope.*4d_f(16|32)<(?!1x)",  # WebGPU accelerator does not support QkvNormRope with batch > 1
     "SelectV2",
@@ -437,8 +434,6 @@ WEBGPU_BASE_DONT_REGISTER = [
     "MoeExperts",  # ML Drift WebGPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
     "scaled_dot_product_attention",
     "Dequantize.*(i8|u8|i4)",  # ML Drift WebGPU does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-    # TODO(b/595608620): Remove once ML Drift IrModel supports MaxUnpooling2D.
-    "MaxPoolUnpool2d",
 ]
 
 WEBGPU_MACOS_OVERRIDES = [
@@ -1300,9 +1295,6 @@ litert_define_ats(
         "6d",  # OpenCL delegate only supports up to 4D tensor layouts
         "7d",  # OpenCL delegate only supports up to 4D tensor layouts
         "8d",  # OpenCL delegate only supports up to 4D tensor layouts
-        # TODO(b/481055324): Remove once ML Drift padding kernel supports
-        # unit-batch (dim0 == 1) padded to > 1.
-        "Pad.*[(][1-4]d_f(16|32)<1[x>].*->[(][1-4]d_f(16|32)<(?!1[x>])",
         "Transpose[^d].*[(]1d_",  # OpenCL Transpose requires multidimensional tensors (rank >= 2)
         "Transpose[^d].*[(][1-8]d_(f32|i1|i4|i8|u8|i16|u16|i32|u32|i64|u64)<",  # OpenCL Transpose executes in FP16 texture buffers; only explicit FP16 Transpose is supported
         "FullyConnected.*(i4|i8|u8)",  # OpenCL delegate does not support quantized INT4/INT8/UINT8 GEMM
@@ -1318,8 +1310,6 @@ litert_define_ats(
         "RuntimeBmm.*(i4|i8)",  # GPU odml.runtime_bmm quantized external_weights expects RHS pre-swizzled by odml.cache_update
         "MoeExperts",  # ML Drift GPU delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "Dequantize.*(i8|u8|i4)",  # ML Drift OpenCL does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-        # TODO(b/595608620): Remove once ML Drift IrModel supports MaxUnpooling2D.
-        "MaxPoolUnpool2d",
         # TODO(b/576190160): Investigate GroupNorm numerical mismatch and SIGKILL on Qualcomm S26 (Adreno 840).
         "GroupNorm",
         "hf_all_minilm_l6_v2",
@@ -1814,9 +1804,6 @@ litert_define_ats(
         "6d",
         "7d",
         "8d",
-        # TODO(b/481055324): Remove once ML Drift padding kernel supports
-        # unit-batch (dim0 == 1) padded to > 1.
-        "Pad.*[(][1-4]d_f(16|32)<1[x>].*->[(][1-4]d_f(16|32)<(?!1[x>])",
         "Swiglu.*3d_f(16|32)<(?!1x)",  # Metal accelerator does not support SwiGLU with batch > 1
         "QkvNormRope.*4d_f(16|32)<(?!1x)",  # Metal accelerator does not support QkvNormRope with batch > 1
         "SelectV2",
@@ -1825,8 +1812,6 @@ litert_define_ats(
         "MoeExperts",  # ML Drift Metal delegate expects tfl.custom "moe" with 4D OHWI weights rather than shlo.composite "odml.moe_experts"
         "scaled_dot_product_attention",
         "Dequantize.*(i8|u8|i4)",  # ML Drift Metal does not support per-channel Dequantize, lacks INT4 Buffer2TensorConverter, and does not apply affine dequantization on quantized graph inputs
-        # TODO(b/595608620): Remove once ML Drift IrModel supports MaxUnpooling2D.
-        "MaxPoolUnpool2d",
     ],
     extra_flags = [
         "--data_seed=42",
@@ -3193,6 +3178,7 @@ cc_test(
         "//litert/cc/internal:litert_rng",
         "//litert/cc/options:litert_apple_coreai_options",
         "//litert/cc/options:litert_gpu_options",
+        "//litert/cc/options:litert_samsung_options",
         "//litert/core:filesystem",
         "//litert/core/model",
         "//litert/core/model:model_load",
