@@ -141,6 +141,11 @@ struct CompiledRunners {
 // Creates the graph inputs for a sequence of `input_seq_len` tokens and a KV
 // cache holding `kv_cache_len` tokens.
 //
+// `kv_cache_len == 0` is the prefill (including 1-token prompts), whose RoPE
+// tables and attention masks are constants. Otherwise it's a decode step,
+// which only supports `input_seq_len == 1` and whose RoPE tables and masks are
+// set at every step. `input_seq_len` must be positive.
+//
 // The KV caches of the local sliding window layers (and their attention mask)
 // only hold the last `sliding_window_size - 1` of these tokens, see
 // `Config::KvCacheLen`.
@@ -190,12 +195,18 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
 //
 // `decode_timing.decode` isn't lapped here: the caller laps the whole step,
 // including the following `UpdateKvCache`.
+//
+// `token_embedding` (`config.embed_dim` values) and `per_layer_embedding`
+// (`config.num_layers * config.per_layer_input_dim` values) receive the
+// embeddings of `current_token`. The caller keeps them between steps, so that
+// the step doesn't allocate them.
 absl::StatusOr<int32_t> ExecuteDecodeStep(
     NnpackRunner& decode_runner, Gemma4Inputs<>& decode_inputs,
     Gemma4Outputs<>& decode_outputs, const Config& config,
     int32_t current_token, int cache_len,
     const GemmaEmbeddingTable& token_embedding_table,
     const GemmaEmbeddingTable& emb_per_layer_table,
+    absl::Span<float> token_embedding, absl::Span<float> per_layer_embedding,
     std::vector<float>& global_cos, std::vector<float>& global_sin,
     std::vector<float>& local_cos, std::vector<float>& local_sin,
     DecodeTiming& decode_timing);
@@ -300,6 +311,10 @@ absl::Status Generate(
   std::vector<int32_t> input_tokens =
       tokenizer.Encode(prompt, /*add_bos=*/true);
   TRACE_EVENT_END(kTensorApiCategory);
+  // `Encode` returns no token at all (not even BOS) when it fails.
+  if (input_tokens.empty()) {
+    return absl::InvalidArgumentError("Failed to tokenize the prompt.");
+  }
   int seq_len = static_cast<int>(input_tokens.size());
 
   if (verbose) {
@@ -329,12 +344,10 @@ absl::Status Generate(
 
   std::cout << prompt << std::flush;
 
-  if (seq_len > 0) {
-    prefill_timing.prefill.SetCountPerLap(seq_len);
-    ABSL_LOG(INFO) << "Prefill " << seq_len << " tokens in "
-                   << prefill_timing.prefill.Duration();
-    ABSL_LOG(INFO) << prefill_timing.Stats();
-  }
+  prefill_timing.prefill.SetCountPerLap(seq_len);
+  ABSL_LOG(INFO) << "Prefill " << seq_len << " tokens in "
+                 << prefill_timing.prefill.Duration();
+  ABSL_LOG(INFO) << prefill_timing.Stats();
 
   if (!options.ignore_eos && IsStopToken(current_token)) {
     if (verbose) {
@@ -367,6 +380,9 @@ absl::Status Generate(
       graphs.decode_inputs, config, cache_len, max_cache_len, batch_size,
       sharing_patterns, host_key_caches, host_value_caches));
 
+  std::vector<float> token_embedding(config.embed_dim);
+  std::vector<float> per_layer_embedding(config.num_layers *
+                                         config.per_layer_input_dim);
   std::vector<float> global_cos(config.global_key_size);
   std::vector<float> global_sin(config.global_key_size);
   std::vector<float> local_cos(config.head_dim);
@@ -383,7 +399,9 @@ absl::Status Generate(
           ExecuteDecodeStep(runners.decode_runner, graphs.decode_inputs,
                             graphs.decode_outputs, config, current_token,
                             cache_len, *loaded_tensors.token_embedding,
-                            *loaded_tensors.emb_per_layer_table, global_cos,
+                            *loaded_tensors.emb_per_layer_table,
+                            absl::MakeSpan(token_embedding),
+                            absl::MakeSpan(per_layer_embedding), global_cos,
                             global_sin, local_cos, local_sin, decode_timing));
 
       LRT_TENSOR_RETURN_IF_ERROR(UpdateKvCache(

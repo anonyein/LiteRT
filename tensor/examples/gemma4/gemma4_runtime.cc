@@ -246,6 +246,23 @@ absl::StatusOr<LoadedTensors> LoadWeightsAndPrepareTensors(
 absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
                                                   const int input_seq_len,
                                                   const int kv_cache_len) {
+  if (input_seq_len <= 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "CreateGemma4Inputs needs at least 1 input token, got ", input_seq_len));
+  }
+  if (kv_cache_len < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "CreateGemma4Inputs got a negative KV cache length: ", kv_cache_len));
+  }
+  // The prefill is the pass without past tokens, whatever its length: a
+  // 1-token prompt still needs the constant RoPE tables and masks.
+  const bool is_prefill = kv_cache_len == 0;
+  if (!is_prefill && input_seq_len != 1) {
+    return absl::UnimplementedError(absl::StrCat(
+        "CreateGemma4Inputs only supports decoding 1 token after past tokens, "
+        "got ",
+        input_seq_len, " tokens after ", kv_cache_len));
+  }
   LRT_TENSOR_ASSIGN_OR_RETURN(const int per_layer_inputs_dim,
                               CheckedPerLayerInputsDim(config));
   const int batch_size = 1;
@@ -256,7 +273,7 @@ absl::StatusOr<Gemma4Inputs<>> CreateGemma4Inputs(const Config& config,
        .type = Type::kFP32,
        .shape = {batch_size, input_seq_len, config.embed_dim}});
 
-  if (input_seq_len > 1) {
+  if (is_prefill) {
     std::tie(inputs.rope_global_cos, inputs.rope_global_sin) =
         RopeCosSin(input_seq_len, config.global_key_size,
                    config.global_base_frequency, config.global_rope_proportion);
@@ -340,6 +357,9 @@ absl::StatusOr<int32_t> ExecutePrefillPass(
     const GemmaEmbeddingTable& emb_per_layer_table,
     PrefillTiming& prefill_timing) {
   TRACE_EVENT(kTensorApiCategory, "Prefill");
+  if (input_tokens.empty()) {
+    return absl::InvalidArgumentError("The prefill needs at least 1 token.");
+  }
   Timer::LapScope lap_scope = prefill_timing.prefill.Lap();
 
   // `Lookup` writes the rows with the width of the table: a table narrower than
@@ -420,6 +440,7 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     int32_t current_token, int cache_len,
     const GemmaEmbeddingTable& token_embedding_table,
     const GemmaEmbeddingTable& emb_per_layer_table,
+    absl::Span<float> token_embedding, absl::Span<float> per_layer_embedding,
     std::vector<float>& global_cos, std::vector<float>& global_sin,
     std::vector<float>& local_cos, std::vector<float>& local_sin,
     DecodeTiming& decode_timing) {
@@ -432,19 +453,14 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
   std::vector<float> sliding_mask(static_cast<size_t>(sliding_seq_k), 0.0f);
   std::vector<float> global_mask(static_cast<size_t>(global_seq_k), 0.0f);
 
-  LockedBufferSpan<const float> token_embeddings =
-      LockedBufferSpan<const float>::Empty();
-  LockedBufferSpan<const float> token_per_layer_embs =
-      LockedBufferSpan<const float>::Empty();
-
   {
     TRACE_EVENT(kTensorApiCategory, "CpuPrep");
     Timer::LapScope cpu_prep_scope = decode_timing.cpu_prep.Lap();
 
-    LRT_TENSOR_ASSIGN_OR_RETURN(token_embeddings,
-                                token_embedding_table.Lookup(current_token));
-    LRT_TENSOR_ASSIGN_OR_RETURN(token_per_layer_embs,
-                                emb_per_layer_table.Lookup(current_token));
+    LRT_TENSOR_RETURN_IF_ERROR(
+        token_embedding_table.LookupInto(current_token, token_embedding));
+    LRT_TENSOR_RETURN_IF_ERROR(
+        emb_per_layer_table.LookupInto(current_token, per_layer_embedding));
 
     RopeCosSin(/*start=*/cache_len, /*seq_len=*/1, config.global_key_size,
                config.global_base_frequency, config.global_rope_proportion,
@@ -465,10 +481,13 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
   {
     TRACE_EVENT(kTensorApiCategory, "Uploads");
     Timer::LapScope uploads_scope = decode_timing.uploads.Lap();
-    absl::Span<const float> token_embeddings_span =
-        absl::MakeConstSpan(token_embeddings.data(), token_embeddings.size());
+    // The runner keeps a view over the data, which the caller keeps alive.
+    // `LookupInto` wrote one row of each table: `SetInput` rejects tables of
+    // other widths than the graph inputs.
+    const absl::Span<const float> token_embedding_view =
+        token_embedding.first(token_embedding_table.EmbeddingDim());
     LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
-        decode_inputs.embedded_input, token_embeddings_span));
+        decode_inputs.embedded_input, token_embedding_view));
 
     LRT_TENSOR_RETURN_IF_ERROR(
         decode_runner.SetInput(decode_inputs.rope_global_cos, global_cos));
@@ -479,10 +498,10 @@ absl::StatusOr<int32_t> ExecuteDecodeStep(
     LRT_TENSOR_RETURN_IF_ERROR(
         decode_runner.SetInput(decode_inputs.rope_local_sin, local_sin));
 
-    absl::Span<const float> per_layer_embs_span = absl::MakeConstSpan(
-        token_per_layer_embs.data(), token_per_layer_embs.size());
+    const absl::Span<const float> per_layer_embedding_view =
+        per_layer_embedding.first(emb_per_layer_table.EmbeddingDim());
     LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
-        decode_inputs.per_layer_token_embeddings, per_layer_embs_span));
+        decode_inputs.per_layer_token_embeddings, per_layer_embedding_view));
 
     LRT_TENSOR_RETURN_IF_ERROR(decode_runner.SetInput(
         decode_inputs.sliding_attention_mask, sliding_mask));

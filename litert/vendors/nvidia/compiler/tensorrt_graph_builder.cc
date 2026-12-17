@@ -59,6 +59,7 @@
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
@@ -186,11 +187,15 @@ AuxStreamChoice TensorRtMaxAuxStreams(const AuxStreamEngine& engine) {
 // The type of the activations inside an island
 // (LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS). BF16 by default ("bf16"), the
 // type the Gemma 4 and Qwen 3.5 exports are validated in; "0" keeps FP32
-// activations, and any other value runs them in FP16.
+// activations, and any other value runs them in FP16. Under the diffusion
+// partition policy the default is FP32 (ActivationsDefaultToFloat32).
 enum class ActivationMode { kFloat32, kFp16, kBf16 };
 
 ActivationMode TensorRtActivationMode() {
   const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS");
+  if (ActivationsDefaultToFloat32(std::getenv(kPartitionPolicyEnv), value)) {
+    return ActivationMode::kFloat32;
+  }
   if (value == nullptr || value[0] == '\0' || std::strcmp(value, "bf16") == 0) {
     return ActivationMode::kBf16;
   }
@@ -734,6 +739,9 @@ Expected<bool> HasSymmetricTensorRtQuantization(const Tensor& tensor,
                                                 bool allow_per_channel);
 bool IsBlockwiseInt4Weights(const Tensor& tensor);
 bool BlockwiseFcPathEnabled();
+std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
+    const Op& op, std::vector<float>* block_scales = nullptr);
+Expected<bool> IsDiffusionDirectFp8FullyConnected(const Op& op);
 
 bool IsSupportedFusedActivation(uint32_t activation) {
   using Opt = litert::ActivationFunctionType;
@@ -875,6 +883,76 @@ Expected<bool> IsElementwiseSupported(const Op& op) {
     return false;
   }
   return HasSupportedFusedActivation(op);
+}
+
+// What diffusion_lowering.h asks of a float operand.
+Expected<DiffusionOperand> DescribeDiffusionOperand(const Tensor& tensor) {
+  DiffusionOperand operand;
+  LITERT_ASSIGN_OR_RETURN(operand.static_float, IsStaticFloatTensor(tensor));
+  operand.element_type = static_cast<int>(tensor.ElementType());
+  operand.constant = tensor.HasWeights();
+  return operand;
+}
+
+// SQUARED_DIFFERENCE, under the diffusion partition policy only
+// (AcceptsSquaredDifference): the variance of the decomposed layer norms of a
+// diffusion transformer.
+Expected<bool> IsSquaredDifferenceSupported(const Op& op) {
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto lhs, DescribeDiffusionOperand(op.Inputs()[0]));
+  LITERT_ASSIGN_OR_RETURN(auto rhs, DescribeDiffusionOperand(op.Inputs()[1]));
+  LITERT_ASSIGN_OR_RETURN(auto out, DescribeDiffusionOperand(op.Outputs()[0]));
+  return AcceptsSquaredDifference(DiffusionPolicyRequested(), lhs, rhs, out);
+}
+
+// How a RESIZE_NEAREST_NEIGHBOR lowers to a TensorRT resize layer, or nullopt
+// when it is not taken: under the diffusion partition policy only
+// (PlanNearestResize), the upsampling of an image decoder.
+Expected<std::optional<NearestResizePlan>> NearestResizePlanOf(const Op& op) {
+  const auto none = std::optional<NearestResizePlan>();
+  if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
+    return none;
+  }
+  const Tensor input = op.Inputs()[0];
+  const Tensor size = op.Inputs()[1];
+  const Tensor output = op.Outputs()[0];
+  NearestResizeFacts facts;
+  LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticFloatTensor(input));
+  LITERT_ASSIGN_OR_RETURN(bool output_static, IsStaticFloatTensor(output));
+  if (!input_static || !output_static) {
+    return none;
+  }
+  facts.static_float = SameElementType(input, output);
+  LITERT_ASSIGN_OR_RETURN(auto input_type, input.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto output_type, output.RankedTensorType());
+  for (auto dim : input_type.Layout().Dimensions()) {
+    facts.input_dims.push_back(dim);
+  }
+  for (auto dim : output_type.Layout().Dimensions()) {
+    facts.output_dims.push_back(dim);
+  }
+  if (size.HasWeights() && size.ElementType() == litert::ElementType::Int32) {
+    LITERT_ASSIGN_OR_RETURN(auto values, ReadInt32Constant(size));
+    if (values.size() == 2) {
+      facts.constant_size = true;
+      facts.size_height = values[0];
+      facts.size_width = values[1];
+    }
+  }
+  if (op.ctx()->get_resize_nearest_neighbor_align_corners_option(
+          op.Get(), &facts.align_corners) != kLiteRtStatusOk ||
+      op.ctx()->get_resize_nearest_neighbor_half_pixel_center_option(
+          op.Get(), &facts.half_pixel_centers) != kLiteRtStatusOk) {
+    return none;
+  }
+  return PlanNearestResize(DiffusionPolicyRequested(), facts);
+}
+
+Expected<bool> IsResizeNearestNeighborSupported(const Op& op) {
+  LITERT_ASSIGN_OR_RETURN(auto plan, NearestResizePlanOf(op));
+  return plan.has_value();
 }
 
 Expected<bool> IsComparisonSupported(const Op& op) {
@@ -4128,9 +4206,16 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
       weights_quantized = false;
     }
   }
-  bool weights_blockwise = false;
-  if (!weights_float && !weights_quantized &&
-      IsBlockwiseInt4Weights(op.Inputs()[1])) {
+  // Under the diffusion partition policy blockwise INT4 weights of any block
+  // size lower to TensorRT's block-scaled dequantize and matrix multiply
+  // (LowerNativeBlockwiseFullyConnected), which needs neither 16-bit
+  // activations nor a CUDA kernel for the activation rows.
+  const bool native_blockwise = NativeBlockwiseFullyConnected(op).has_value();
+  LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                          IsDiffusionDirectFp8FullyConnected(op));
+  bool weights_blockwise = native_blockwise;
+  if (!native_blockwise && !direct_fp8 && !weights_float &&
+      !weights_quantized && IsBlockwiseInt4Weights(op.Inputs()[1])) {
     if (!BlockwiseFcPathEnabled()) {
       LogFullyConnectedReject(op, "blockwise weights need the CUDA GEMV path");
       return false;
@@ -4157,7 +4242,8 @@ Expected<bool> IsFullyConnectedSupported(const Op& op) {
     }
     weights_blockwise = true;
   }
-  if (!weights_float && !weights_quantized && !weights_blockwise) {
+  if (!weights_float && !weights_quantized && !weights_blockwise &&
+      !direct_fp8) {
     LogFullyConnectedReject(
         op, "weights are neither float nor supported quantized");
     return false;
@@ -4356,11 +4442,98 @@ Expected<bool> IsDepthwiseConv2dSupported(const Op& op) {
   return true;
 }
 
-// EMBEDDING_LOOKUP of INT32 ids in a constant FP32 table [rows, columns]
-// EMBEDDING_LOOKUP of an unquantized FP32 table or a symmetric per-row INT8
-// table [rows, columns]: the row gather plugin, with the table read from the
-// weight store when there is one (LowerEmbeddingLookup).
+// The shape of `tensor` when it is ranked and static: `is_static`, and the
+// dimensions in `dims`.
+void DescribeStaticShape(const Tensor& tensor, bool* is_static,
+                         std::vector<int64_t>* dims) {
+  *is_static = false;
+  dims->clear();
+  const auto type = tensor.RankedTensorType();
+  if (!type || type->Layout().HasStrides()) {
+    return;
+  }
+  for (auto dim : type->Layout().Dimensions()) {
+    if (dim < 0) {
+      dims->clear();
+      return;
+    }
+    dims->push_back(dim);
+  }
+  *is_static = true;
+}
+
+// The form of the table of an EMBEDDING_LOOKUP that lowers to TensorRT layers
+// (LowerDiffusionEmbeddingLookup), or nullopt when the op is not taken that
+// way: under the diffusion partition policy only
+// (PlanDiffusionEmbeddingLookup), the token embedding of a text encoder.
+std::optional<EmbeddingTableKind> DiffusionEmbeddingLookupKindOf(const Op& op) {
+  if (!DiffusionPolicyRequested() || op.Inputs().size() != 2 ||
+      op.Outputs().size() != 1) {
+    return std::nullopt;
+  }
+  const Tensor ids = op.Inputs()[0];
+  const Tensor table = op.Inputs()[1];
+  const Tensor output = op.Outputs()[0];
+  DiffusionEmbeddingLookupFacts facts;
+  facts.ids_constant = ids.HasWeights();
+  facts.ids_int32 = ids.ElementType() == litert::ElementType::Int32;
+  DescribeStaticShape(ids, &facts.ids_static, &facts.ids_dims);
+  facts.table_constant = table.HasWeights();
+  if (table.ElementType() == litert::ElementType::Float32) {
+    facts.table_element = EmbeddingTableElement::kFloat32;
+  } else if (table.ElementType() == litert::ElementType::Int8) {
+    facts.table_element = EmbeddingTableElement::kInt8;
+  }
+  DescribeStaticShape(table, &facts.table_static, &facts.table_dims);
+  if (facts.table_constant) {
+    facts.table_bytes = static_cast<int64_t>(table.Weights().Bytes().size());
+  }
+  switch (table.QTypeId()) {
+    case kLiteRtQuantizationNone:
+      break;
+    case kLiteRtQuantizationPerTensor: {
+      const auto q = table.PerTensorQuantization();
+      facts.quantization = EmbeddingTableQuantization::kPerTensor;
+      facts.scales.push_back(q.scale);
+      facts.zero_points.push_back(q.zero_point);
+      break;
+    }
+    case kLiteRtQuantizationPerChannel: {
+      const auto q = table.PerChannelQuantization();
+      // Only a table with a scale per row has its scales read: the others
+      // are declined whatever theirs are.
+      if (q.scales == nullptr || q.zero_points == nullptr ||
+          facts.table_dims.size() != 2 ||
+          q.num_channels != static_cast<uint64_t>(facts.table_dims[0])) {
+        facts.quantization = EmbeddingTableQuantization::kOther;
+        break;
+      }
+      facts.quantization = EmbeddingTableQuantization::kPerChannel;
+      facts.quantized_dimension = q.quantized_dimension;
+      facts.scales.assign(q.scales, q.scales + q.num_channels);
+      facts.zero_points.assign(q.zero_points, q.zero_points + q.num_channels);
+      break;
+    }
+    default:
+      facts.quantization = EmbeddingTableQuantization::kOther;
+      break;
+  }
+  facts.output_float32 = output.ElementType() == litert::ElementType::Float32;
+  facts.output_unquantized = output.QTypeId() == kLiteRtQuantizationNone;
+  DescribeStaticShape(output, &facts.output_static, &facts.output_dims);
+  return PlanDiffusionEmbeddingLookup(/*diffusion_policy=*/true, facts);
+}
+
+// EMBEDDING_LOOKUP of INT32 ids in an unquantized FP32 table or a symmetric
+// per-row INT8 table [rows, columns]: the row gather plugin, with the table
+// read from the weight store when there is one (LowerEmbeddingLookup). Under
+// the diffusion partition policy the answer is DiffusionEmbeddingLookupKindOf's
+// alone, INT8 tables included: its engines have no plugin and build without a
+// GPU.
 Expected<bool> IsEmbeddingLookupSupported(const Op& op) {
+  if (DiffusionPolicyRequested()) {
+    return DiffusionEmbeddingLookupKindOf(op).has_value();
+  }
   if (op.Inputs().size() != 2 || op.Outputs().size() != 1) {
     return false;
   }
@@ -4707,6 +4880,148 @@ bool BlockwiseFcPathEnabled() {
          GetCudaGemmMode() != CudaGemmMode::kOff;
 }
 
+// The blockwise INT4 weights of the float FULLY_CONNECTED `op` as TensorRT
+// takes them in a block-scaled dequantize, or nullopt when the op does not
+// lower that way: under the diffusion partition policy only
+// (MatchNativeBlockwiseInt4), with packed weights and scales of the sizes
+// their shapes imply and scales that are finite and positive. `block_scales`
+// receives the scales as FP32 values, row by row.
+std::optional<NativeBlockwiseInt4> NativeBlockwiseFullyConnected(
+    const Op& op, std::vector<float>* block_scales) {
+  if (!DiffusionPolicyRequested() || op.Inputs().size() < 2 ||
+      op.Outputs().size() != 1 || !IsFloatLike(op.Inputs()[0].ElementType()) ||
+      !IsFloatLike(op.Outputs()[0].ElementType())) {
+    return std::nullopt;
+  }
+  const Tensor weights = op.Inputs()[1];
+  BlockwiseInt4Facts facts;
+  facts.int4_constant = weights.ElementType() == litert::ElementType::Int4 &&
+                        weights.HasWeights();
+  facts.blockwise = weights.QTypeId() == kLiteRtQuantizationBlockWise;
+  if (!facts.int4_constant || !facts.blockwise) {
+    return std::nullopt;
+  }
+  const auto q = weights.BlockWiseQuantization();
+  if (q.scales == nullptr) {
+    return std::nullopt;
+  }
+  facts.has_zero_points = q.zero_points != nullptr;
+  facts.block_size = q.block_size;
+  const auto weights_type = weights.RankedTensorType();
+  const Tensor scales(weights.Context(), q.scales);
+  const auto scales_type = scales.RankedTensorType();
+  if (!weights_type || !scales_type) {
+    return std::nullopt;
+  }
+  for (auto dim : weights_type->Layout().Dimensions()) {
+    facts.dims.push_back(dim);
+  }
+  for (auto dim : scales_type->Layout().Dimensions()) {
+    facts.scales_dims.push_back(dim);
+  }
+  const bool scales_fp16 = scales.ElementType() == litert::ElementType::Float16;
+  facts.scales_constant_float =
+      scales.HasWeights() &&
+      (scales_fp16 || scales.ElementType() == litert::ElementType::Float32);
+  const auto match = MatchNativeBlockwiseInt4(/*diffusion_policy=*/true, facts);
+  if (!match.has_value()) {
+    return std::nullopt;
+  }
+  const size_t weight_count =
+      static_cast<size_t>(match->rows) * static_cast<size_t>(match->columns);
+  if (weights.Weights().Bytes().size() != (weight_count + 1) / 2) {
+    return std::nullopt;
+  }
+  const size_t scale_count = weight_count / static_cast<size_t>(match->block);
+  const auto scale_bytes = scales.Weights().Bytes();
+  if (scale_bytes.size() != scale_count * (scales_fp16 ? 2 : 4)) {
+    return std::nullopt;
+  }
+  std::vector<float> values(scale_count);
+  if (scales_fp16) {
+    for (size_t i = 0; i < scale_count; ++i) {
+      uint16_t bits;
+      std::memcpy(&bits, scale_bytes.data() + 2 * i, sizeof(bits));
+      values[i] = HalfBitsToFloat(bits);
+    }
+  } else {
+    std::memcpy(values.data(), scale_bytes.data(), scale_bytes.size());
+  }
+  if (!BlockScalesAreUsable(values)) {
+    return std::nullopt;
+  }
+  if (block_scales != nullptr) {
+    *block_scales = std::move(values);
+  }
+  return match;
+}
+
+// Whether `op` is a FULLY_CONNECTED over direct FLOAT8_E4M3FN constant weights
+// [O, K] under the diffusion partition policy (AcceptsDirectFp8FullyConnected).
+Expected<bool> IsDiffusionDirectFp8FullyConnected(const Op& op) {
+  if (!DiffusionPolicyRequested() || op.Inputs().size() < 2 ||
+      op.Inputs().size() > 3 || op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor weights = op.Inputs()[1];
+  if (weights.ElementType() != litert::ElementType::Float8E4M3FN ||
+      !weights.HasWeights()) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool weights_static, IsStaticRankedTensor(weights));
+  if (!weights_static) {
+    return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(auto weights_type, weights.RankedTensorType());
+  DirectFp8FcFacts facts;
+  facts.fp8_constant = true;
+  for (auto dim : weights_type.Layout().Dimensions()) {
+    facts.dims.push_back(dim);
+  }
+  if (facts.dims.size() != 2 || facts.dims[0] <= 0 || facts.dims[1] <= 0) {
+    return false;
+  }
+  const size_t expected_bytes =
+      static_cast<size_t>(facts.dims[0]) * static_cast<size_t>(facts.dims[1]);
+  if (weights.Weights().Bytes().size() != expected_bytes) {
+    return false;
+  }
+  switch (weights.QTypeId()) {
+    case kLiteRtQuantizationPerTensor: {
+      const auto q = weights.PerTensorQuantization();
+      facts.quant_kind = Fp8QuantKind::kPerTensor;
+      facts.scales.push_back(q.scale);
+      facts.zero_points.push_back(q.zero_point);
+      break;
+    }
+    case kLiteRtQuantizationPerChannel: {
+      const auto q = weights.PerChannelQuantization();
+      if (q.scales == nullptr || q.zero_points == nullptr ||
+          q.num_channels != static_cast<uint64_t>(facts.dims[0])) {
+        return false;
+      }
+      facts.quant_kind = Fp8QuantKind::kPerChannel;
+      facts.quantized_dimension = q.quantized_dimension;
+      facts.scales.assign(q.scales, q.scales + q.num_channels);
+      facts.zero_points.assign(q.zero_points, q.zero_points + q.num_channels);
+      break;
+    }
+    default:
+      return false;
+  }
+  facts.input_float32 =
+      op.Inputs()[0].ElementType() == litert::ElementType::Float32;
+  facts.output_float32 =
+      op.Outputs()[0].ElementType() == litert::ElementType::Float32;
+  if (op.Inputs().size() == 3) {
+    const Tensor bias = op.Inputs()[2];
+    LITERT_ASSIGN_OR_RETURN(bool bias_static, IsStaticFloatTensor(bias));
+    facts.bias_ok = bias.HasWeights() && bias_static &&
+                    bias.ElementType() == litert::ElementType::Float32;
+  }
+  return AcceptsDirectFp8FullyConnected(/*diffusion_policy=*/true, facts);
+}
+
 Expected<bool> IsQuantizeSupported(const Op& op) {
   if (op.Inputs().size() != 1 || op.Outputs().size() != 1) {
     return false;
@@ -4731,9 +5046,45 @@ Expected<bool> IsQuantizeSupported(const Op& op) {
       op.Outputs()[0], /*allow_per_channel=*/op.Inputs()[0].HasWeights());
 }
 
+// DEQUANTIZE(FLOAT16 constant without quantization -> FLOAT32, same static
+// shape), under the diffusion partition policy only
+// (AcceptsFloat16ConstantDequantize).
+Expected<bool> IsDiffusionFloat16ConstantDequantize(const Op& op) {
+  if (op.Inputs().size() != 1 || op.Outputs().size() != 1) {
+    return false;
+  }
+  const Tensor input = op.Inputs()[0];
+  const Tensor output = op.Outputs()[0];
+  LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticRankedTensor(input));
+  LITERT_ASSIGN_OR_RETURN(bool output_static, IsStaticTensorRtTensor(output));
+  if (!input_static || !output_static) {
+    return false;
+  }
+  Float16ConstantDequantizeFacts facts;
+  facts.input_constant = input.HasWeights();
+  facts.input_float16 = input.ElementType() == litert::ElementType::Float16;
+  facts.input_unquantized = input.QTypeId() == kLiteRtQuantizationNone;
+  facts.output_float32 = output.ElementType() == litert::ElementType::Float32;
+  facts.output_unquantized = output.QTypeId() == kLiteRtQuantizationNone;
+  LITERT_ASSIGN_OR_RETURN(auto input_type, input.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto output_type, output.RankedTensorType());
+  for (auto dim : input_type.Layout().Dimensions()) {
+    facts.input_dims.push_back(dim);
+  }
+  for (auto dim : output_type.Layout().Dimensions()) {
+    facts.output_dims.push_back(dim);
+  }
+  return AcceptsFloat16ConstantDequantize(DiffusionPolicyRequested(), facts);
+}
+
 Expected<bool> IsDequantizeSupported(const Op& op) {
   if (op.Inputs().size() != 1 || op.Outputs().size() != 1) {
     return false;
+  }
+  LITERT_ASSIGN_OR_RETURN(bool diffusion_fp16,
+                          IsDiffusionFloat16ConstantDequantize(op));
+  if (diffusion_fp16) {
+    return true;
   }
   const Tensor input = op.Inputs()[0];
   LITERT_ASSIGN_OR_RETURN(bool input_static, IsStaticRankedTensor(input));
@@ -5020,6 +5371,25 @@ std::optional<float> ReadFloat32Scalar(const Tensor& tensor) {
   float value = 0.0f;
   std::memcpy(&value, bytes.data(), sizeof(value));
   return value;
+}
+
+Expected<std::vector<float>> ReadFloat32Constant(const Tensor& tensor) {
+  if (!tensor.HasWeights() || !IsUnquantizedFloat32(tensor)) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "Expected an unquantized FLOAT32 constant tensor");
+  }
+  LITERT_ASSIGN_OR_RETURN(auto type, tensor.RankedTensorType());
+  LITERT_ASSIGN_OR_RETURN(auto num_elements, NumElements(type));
+  const auto bytes = tensor.Weights().Bytes();
+  if (bytes.size() != static_cast<size_t>(num_elements) * sizeof(float)) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "FLOAT32 constant byte size does not match element count");
+  }
+  std::vector<float> values(static_cast<size_t>(num_elements));
+  if (!values.empty()) {
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+  }
+  return values;
 }
 
 float HalfBitsToFloat(uint16_t half) {
@@ -5496,6 +5866,11 @@ class TensorRtGraphBuilder {
     if (Fp16ActivationsEnabled() && Fp32RouterEnabled()) {
       FindFp32RouterChains(subgraph);
     }
+    LITERT_RETURN_IF_ERROR(FindDiffusionNarrowProducts(subgraph));
+    LITERT_RETURN_IF_ERROR(FindDiffusionFp8QdqChains(subgraph));
+    LITERT_RETURN_IF_ERROR(FindDiffusionFp16Islands(subgraph));
+    FindDiffusionNchwTwins(subgraph);
+    LITERT_RETURN_IF_ERROR(FindDiffusionHalfScores(subgraph));
     if (megakernel_body_) {
       LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
     }
@@ -5526,6 +5901,13 @@ class TensorRtGraphBuilder {
       }
     }
     LITERT_RETURN_IF_ERROR(MarkOutputs(subgraph, trtllm_head));
+    LogDiffusionFp16Islands();
+    LogDiffusionNchwTwins();
+    LogDiffusionFp8DynamicInputs();
+    LogDiffusionNarrowProducts();
+    LogDiffusionFp16RuntimeFc();
+    LogDiffusionHalfScores();
+    LogDiffusionFoldedInt4Weights();
     LogExactFp32PathEnds();
     LogSharedStates();
     LogRotatedLinearSummary();
@@ -5592,6 +5974,11 @@ class TensorRtGraphBuilder {
                  "NVIDIA TensorRT-RTX keeping CUDA GEMV plugin plan "
                  "self-contained because its packed INT8 plugin weights "
                  "cannot be stripped safely by this SDK");
+    }
+
+    if (EnvEnabled("LITERT_NVIDIA_TENSORRT_DUMP_ENGINE_INFO",
+                   /*default_value=*/false)) {
+      config_->setProfilingVerbosity(nvinfer1::ProfilingVerbosity::kDETAILED);
     }
 
     memory_profiler_.Log("engine_serialize_begin");
@@ -6954,6 +7341,12 @@ class TensorRtGraphBuilder {
               name.substr(name.size() - entry.size()) != entry) {
             continue;
           }
+          if (HasNchwTwin(output)) {
+            // A tensor held as its NCHW twin leaves in NHWC, as it is named.
+            const HalfAware half_aware(this);
+            LITERT_ASSIGN_OR_RETURN(auto* nhwc, GetTensor(output));
+            static_cast<void>(nhwc);
+          }
           auto it = tensor_map_.find(output.Get());
           if (it == tensor_map_.end() || it->second == nullptr ||
               it->second->isNetworkInput() || it->second->isNetworkOutput()) {
@@ -7002,11 +7395,17 @@ class TensorRtGraphBuilder {
       }
       const auto& output = outputs[i];
       auto it = tensor_map_.find(output.Get());
-      if (it == tensor_map_.end() || it->second == nullptr) {
+      nvinfer1::ITensor* out = nullptr;
+      if (it != tensor_map_.end() && it->second != nullptr) {
+        out = it->second;
+      } else if (dequantized_fp16_constants_.count(output.Get()) != 0 ||
+                 HasNchwTwin(output)) {
+        // A tensor held as its NCHW twin leaves in NHWC.
+        LITERT_ASSIGN_OR_RETURN(out, GetTensor(output));
+      } else {
         return Error(kLiteRtStatusErrorCompilation,
                      "Subgraph output was not produced by TensorRT network");
       }
-      nvinfer1::ITensor* out = it->second;
       // Prefer a raw boundary-format tensor when one was recorded (cache
       // updates); in FP16 mode otherwise convert the in-network FP16 value
       // back to the tensor's boundary format (int8 for quantized, fp32 for
@@ -7053,6 +7452,22 @@ class TensorRtGraphBuilder {
             LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, boundary_type));
           }
         }
+      } else if (fp16_islands_ && IsIslandValue(output, out)) {
+        // An island value leaves as the FLOAT32 the model declares.
+        LITERT_ASSIGN_OR_RETURN(out,
+                                AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      }
+      if (nchw_twins_ && (out->isNetworkInput() || out->isNetworkOutput())) {
+        // NCHW twins let one TensorRT tensor stand for several tensors of the
+        // model (a TRANSPOSE between the layouts adds no layer): an output
+        // that would be an input of the network, or an output it already
+        // has, gets a tensor of its own.
+        auto* identity = network_->addIdentity(*out);
+        if (identity == nullptr || identity->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add a TensorRT identity layer for an output");
+        }
+        out = identity->getOutput(0);
       }
       std::string name = TensorName("output", output, i);
       if (transposed_caches_.count(output.Get()) != 0) {
@@ -8881,6 +9296,93 @@ class TensorRtGraphBuilder {
     return layer->getOutput(0);
   }
 
+  // Declares the lowering that holds it half-aware for its scope: under FP16
+  // islands GetTensor then hands it island values in FP16. `aware` false
+  // declares nothing (a lowering that is half-aware for some of its ops).
+  // Without FP16 islands it has no effect.
+  class HalfAware {
+   public:
+    explicit HalfAware(TensorRtGraphBuilder* builder, bool aware = true)
+        : builder_(builder), previous_(builder->half_aware_) {
+      builder_->half_aware_ = aware;
+    }
+    ~HalfAware() { builder_->half_aware_ = previous_; }
+    HalfAware(const HalfAware&) = delete;
+    HalfAware& operator=(const HalfAware&) = delete;
+
+   private:
+    TensorRtGraphBuilder* builder_;
+    bool previous_;
+  };
+
+  // Whether `value`, what tensor_map_ holds for `tensor`, is an island value:
+  // a FLOAT32 tensor of the model held in FP16.
+  static bool IsIslandValue(const Tensor& tensor, nvinfer1::ITensor* value) {
+    return value != nullptr && value->getType() == nvinfer1::DataType::kHALF &&
+           tensor.ElementType() == litert::ElementType::Float32;
+  }
+
+  // The FP32 view of the island value `value`: one cast, shared by the
+  // lowerings that are not half-aware.
+  Expected<nvinfer1::ITensor*> IslandFp32View(nvinfer1::ITensor* value) {
+    if (auto it = island_fp32_views_.find(value);
+        it != island_fp32_views_.end()) {
+      return it->second;
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* view,
+                            AddCastTensor(value, nvinfer1::DataType::kFLOAT));
+    island_fp32_views_[value] = view;
+    return view;
+  }
+
+  // The NCHW twin of `tensor` (see nchw_twins_), or null when it has none.
+  // Null also for a twin that is an island value when the lowering that asks
+  // is not half-aware: it reads the NHWC tensor through GetTensor, in FP32,
+  // as it does without the switches.
+  nvinfer1::ITensor* NchwTwin(const Tensor& tensor) const {
+    if (!nchw_twins_) {
+      return nullptr;
+    }
+    const auto it = nchw_twin_map_.find(tensor.Get());
+    if (it == nchw_twin_map_.end()) {
+      return nullptr;
+    }
+    if (fp16_islands_ && !half_aware_ && IsIslandValue(tensor, it->second)) {
+      return nullptr;
+    }
+    return it->second;
+  }
+
+  // Whether `tensor` is held as an NCHW twin, whoever asks.
+  bool HasNchwTwin(const Tensor& tensor) const {
+    return nchw_twins_ && nchw_twin_map_.count(tensor.Get()) != 0;
+  }
+
+  // Holds the result `tensor` of a lowering as its NCHW twin `twin`: no NHWC
+  // tensor is added for it unless a lowering that does not compute on twins
+  // asks (GetTensor).
+  Expected<void> SetNchwTwin(const Tensor& tensor, nvinfer1::ITensor* twin) {
+    if (twin == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT layer produced null output");
+    }
+    twin->setName(KeepName(UniqueName(
+        "tensor_" + std::to_string(tensor.TensorIndex()) + "_nchw")));
+    nchw_twin_map_[tensor.Get()] = twin;
+    return {};
+  }
+
+  // Gives `to` the bound of `from` when it has one: an op that moves or
+  // repeats values keeps the bound on their magnitude.
+  void CarryIslandBound(nvinfer1::ITensor* from, nvinfer1::ITensor* to) {
+    if (!fp16_islands_ || to->getType() != nvinfer1::DataType::kHALF) {
+      return;
+    }
+    if (auto it = island_bounds_.find(from); it != island_bounds_.end()) {
+      island_bounds_[to] = it->second;
+    }
+  }
+
   Expected<nvinfer1::ITensor*> GetTensor(const Tensor& tensor) {
     if (lowering_fp32_chain_) {
       // An op of an FP32 chain reads the chain's FP32 values and exact FP32
@@ -8895,7 +9397,20 @@ class TensorRtGraphBuilder {
         return GetExactFp32Tensor(tensor);
       }
     }
-    if (auto it = tensor_map_.find(tensor.Get()); it != tensor_map_.end()) {
+    auto it = tensor_map_.find(tensor.Get());
+    if (it == tensor_map_.end() && HasNchwTwin(tensor)) {
+      // A lowering that does not compute on twins: the NHWC tensor,
+      // transposed from the twin once.
+      nvinfer1::ITensor* const twin = nchw_twin_map_.at(tensor.Get());
+      LITERT_ASSIGN_OR_RETURN(auto* nhwc, TransposeNchwToNhwc(twin));
+      CarryIslandBound(twin, nhwc);
+      ++nchw_twin_transposes_;
+      it = tensor_map_.emplace(tensor.Get(), nhwc).first;
+    }
+    if (it != tensor_map_.end()) {
+      if (fp16_islands_ && !half_aware_ && IsIslandValue(tensor, it->second)) {
+        return IslandFp32View(it->second);
+      }
       return it->second;
     }
     if (auto value = quant_values_.find(tensor.Get());
@@ -8908,6 +9423,19 @@ class TensorRtGraphBuilder {
     if (auto lazy = lazy_fanout_slices_.find(tensor.Get());
         lazy != lazy_fanout_slices_.end()) {
       return MaterializeLazyFanoutSlice(tensor, lazy->second);
+    }
+    if (auto it = dequantized_fp16_constants_.find(tensor.Get());
+        it != dequantized_fp16_constants_.end()) {
+      // A non-FC consumer (or subgraph output) reads a diffusion-policy
+      // DEQUANTIZE(FLOAT16 const -> FLOAT32): widen lazily to the activation
+      // type on first use.
+      const nvinfer1::DataType activation_type =
+          Fp16ActivationsEnabled() ? ModeFloatType()
+                                   : nvinfer1::DataType::kFLOAT;
+      LITERT_ASSIGN_OR_RETURN(auto* view,
+                              AddCastTensor(it->second, activation_type));
+      tensor_map_[tensor.Get()] = view;
+      return view;
     }
     if (!tensor.HasWeights()) {
       return Error(kLiteRtStatusErrorCompilation,
@@ -9149,9 +9677,159 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // What PlanIslandElementwise needs to know of the operand `tensor` of an
+  // elementwise op, `value` being what GetTensor gave for it.
+  IslandElementwiseOperand DescribeIslandOperand(const Tensor& tensor,
+                                                 nvinfer1::ITensor* value) {
+    IslandElementwiseOperand operand;
+    if (!tensor.HasWeights()) {
+      operand.island_value = IsIslandValue(tensor, value);
+      if (auto it = island_bounds_.find(value);
+          operand.island_value && it != island_bounds_.end()) {
+        operand.has_bound = true;
+        operand.bound = it->second;
+      }
+      return operand;
+    }
+    if (tensor.ElementType() != litert::ElementType::Float32 ||
+        tensor.QTypeId() != kLiteRtQuantizationNone ||
+        value->getType() != nvinfer1::DataType::kFLOAT) {
+      return operand;
+    }
+    const auto bytes = tensor.Weights().Bytes();
+    std::vector<float> values(bytes.size() / sizeof(float));
+    if (values.empty() || values.size() * sizeof(float) != bytes.size()) {
+      return operand;
+    }
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    operand.float32_constant = true;
+    operand.constant_fits_fp16 =
+        Float32ConstantFitsFp16(values.data(), values.size());
+    operand.constant_max_magnitude =
+        Float32MaxMagnitude(values.data(), values.size());
+    return operand;
+  }
+
+  // Under FP16 islands, gives the operands of the elementwise op `op` the type
+  // it computes in (PlanIslandElementwise): FP16, a constant next to an island
+  // value converted to it; or FP32, the island values read through their FP32
+  // views. An op without an island value is left as it is. Returns the plan,
+  // for the bound of the result.
+  Expected<IslandElementwisePlan> MatchIslandElementwiseTypes(
+      const Op& op, nvinfer1::ITensor*& lhs, nvinfer1::ITensor*& rhs) {
+    IslandElementwisePlan plan;
+    const Tensor lhs_tensor = op.Inputs()[0];
+    const Tensor rhs_tensor = op.Inputs()[1];
+    const IslandElementwiseOperand lhs_operand =
+        DescribeIslandOperand(lhs_tensor, lhs);
+    const IslandElementwiseOperand rhs_operand =
+        DescribeIslandOperand(rhs_tensor, rhs);
+    if (!lhs_operand.island_value && !rhs_operand.island_value) {
+      return plan;
+    }
+    IslandElementwiseOp island_op = IslandElementwiseOp::kAdd;
+    switch (op.Code()) {
+      case kLiteRtOpCodeTflAdd:
+        island_op = IslandElementwiseOp::kAdd;
+        break;
+      case kLiteRtOpCodeTflSub:
+        island_op = IslandElementwiseOp::kSub;
+        break;
+      case kLiteRtOpCodeTflMul:
+        island_op = IslandElementwiseOp::kMul;
+        break;
+      case kLiteRtOpCodeTflMaximum:
+        island_op = IslandElementwiseOp::kMaximum;
+        break;
+      case kLiteRtOpCodeTflMinimum:
+        island_op = IslandElementwiseOp::kMinimum;
+        break;
+      default:
+        island_op = IslandElementwiseOp::kDiv;
+        break;
+    }
+    plan = PlanIslandElementwise(island_op, lhs_operand, rhs_operand);
+    if (plan.fp16) {
+      LITERT_ASSIGN_OR_RETURN(lhs,
+                              AddCastTensor(lhs, nvinfer1::DataType::kHALF));
+      LITERT_ASSIGN_OR_RETURN(rhs,
+                              AddCastTensor(rhs, nvinfer1::DataType::kHALF));
+      ++island_elementwise_fp16_;
+      return plan;
+    }
+    if (lhs_operand.island_value) {
+      LITERT_ASSIGN_OR_RETURN(lhs, IslandFp32View(lhs));
+    }
+    if (rhs_operand.island_value) {
+      LITERT_ASSIGN_OR_RETURN(rhs, IslandFp32View(rhs));
+    }
+    ++island_elementwise_fp32_;
+    const auto kind = [](const IslandElementwiseOperand& operand) {
+      if (operand.island_value) {
+        return operand.has_bound ? "fp16 bounded" : "fp16";
+      }
+      if (operand.float32_constant) {
+        return operand.constant_fits_fp16 ? "constant"
+                                          : "constant that does not fit";
+      }
+      return "fp32";
+    };
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion fp16 islands: elementwise op "
+               "code=%d of tensor %u computes in FP32: operands %u (%s), %u "
+               "(%s)",
+               static_cast<int>(op.Code()), op.Outputs()[0].TensorIndex(),
+               lhs_tensor.TensorIndex(), kind(lhs_operand),
+               rhs_tensor.TensorIndex(), kind(rhs_operand));
+    return plan;
+  }
+
+  // What TwinElementwiseOnTwins needs to know of the operand `tensor` of an
+  // elementwise op.
+  TwinElementwiseOperand DescribeTwinOperand(const Tensor& tensor) const {
+    TwinElementwiseOperand operand;
+    bool is_static = false;
+    DescribeStaticShape(tensor, &is_static, &operand.dims);
+    if (!tensor.HasWeights()) {
+      operand.twinned = is_static && NchwTwin(tensor) != nullptr;
+      return operand;
+    }
+    int64_t elements = is_static ? 1 : 0;
+    for (const int64_t dim : operand.dims) {
+      elements *= dim;
+    }
+    operand.one_element_constant = elements == 1;
+    return operand;
+  }
+
+  // Whether ADD, SUB or MUL `op` computes on the NCHW twins of its operands
+  // (TwinElementwiseOnTwins), its result held as a twin.
+  bool ElementwiseOnTwins(const Op& op) const {
+    if (!nchw_twins_ || op.Inputs().size() != 2 ||
+        (op.Code() != kLiteRtOpCodeTflAdd && op.Code() != kLiteRtOpCodeTflSub &&
+         op.Code() != kLiteRtOpCodeTflMul)) {
+      return false;
+    }
+    return TwinElementwiseOnTwins(DescribeTwinOperand(op.Inputs()[0]),
+                                  DescribeTwinOperand(op.Inputs()[1]));
+  }
+
   Expected<void> LowerElementwise(const Op& op) {
-    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
-    LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
+    const HalfAware half_aware(this, HasFloat32Result(op));
+    const bool on_twins = ElementwiseOnTwins(op);
+    nvinfer1::ITensor* lhs = on_twins ? NchwTwin(op.Inputs()[0]) : nullptr;
+    nvinfer1::ITensor* rhs = on_twins ? NchwTwin(op.Inputs()[1]) : nullptr;
+    if (lhs == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(lhs, GetTensor(op.Inputs()[0]));
+    }
+    if (rhs == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(rhs, GetTensor(op.Inputs()[1]));
+    }
+    IslandElementwisePlan island_plan;
+    if (fp16_islands_) {
+      LITERT_ASSIGN_OR_RETURN(island_plan,
+                              MatchIslandElementwiseTypes(op, lhs, rhs));
+    }
     nvinfer1::ElementWiseOperation operation;
     switch (op.Code()) {
       case kLiteRtOpCodeTflAdd:
@@ -9202,7 +9880,91 @@ class TensorRtGraphBuilder {
           out,
           AddQuantizeTensor(out, op.Outputs()[0], nvinfer1::DataType::kINT8));
     }
+    if (island_plan.fp16 && island_plan.has_bound) {
+      // A fused activation only lowers the magnitude.
+      island_bounds_[out] = island_plan.bound;
+    }
+    if (on_twins) {
+      return SetNchwTwin(op.Outputs()[0], out);
+    }
     return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // SQUARED_DIFFERENCE(a, b) = (a - b) * (a - b), the operands broadcast as
+  // for the other elementwise ops.
+  Expected<void> LowerSquaredDifference(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
+    LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(lhs, rhs));
+    auto* difference = network_->addElementWise(
+        *lhs, *rhs, nvinfer1::ElementWiseOperation::kSUB);
+    if (difference == nullptr || difference->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT difference of a squared "
+                   "difference");
+    }
+    auto* square = network_->addElementWise(
+        *difference->getOutput(0), *difference->getOutput(0),
+        nvinfer1::ElementWiseOperation::kPROD);
+    if (square == nullptr || square->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the TensorRT square of a squared difference");
+    }
+    return SetOutputTensor(op.Outputs()[0], square->getOutput(0));
+  }
+
+  // RESIZE_NEAREST_NEIGHBOR as one resize layer on the NHWC tensor: H and W
+  // take the result's sizes, N and C keep theirs (NearestResizePlanOf).
+  Expected<void> LowerResizeNearestNeighbor(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(auto plan, NearestResizePlanOf(op));
+    if (!plan.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported TensorRT nearest-neighbor resize");
+    }
+    const HalfAware half_aware(this, HasFloat32Result(op));
+    // NCHW twins: the same resize of the twin, H and W being its last axes.
+    nvinfer1::ITensor* const twin = NchwTwin(op.Inputs()[0]);
+    nvinfer1::ITensor* input = twin;
+    if (input == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(input, GetTensor(op.Inputs()[0]));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+    if (twin != nullptr) {
+      output_dims = nvinfer1::Dims{4,
+                                   {output_dims.d[0], output_dims.d[3],
+                                    output_dims.d[1], output_dims.d[2]}};
+    }
+    auto* layer = network_->addResize(*input);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT resize layer");
+    }
+    layer->setResizeMode(nvinfer1::InterpolationMode::kNEAREST);
+    switch (plan->coordinates) {
+      case ResizeCoordinates::kAsymmetric:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kASYMMETRIC);
+        break;
+      case ResizeCoordinates::kHalfPixel:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kHALF_PIXEL);
+        break;
+      case ResizeCoordinates::kAlignCorners:
+        layer->setCoordinateTransformation(
+            nvinfer1::ResizeCoordinateTransformation::kALIGN_CORNERS);
+        break;
+    }
+    layer->setNearestRounding(plan->rounding == ResizeRounding::kFloor
+                                  ? nvinfer1::ResizeRoundMode::kFLOOR
+                                  : nvinfer1::ResizeRoundMode::kHALF_UP);
+    layer->setOutputDimensions(output_dims);
+    CarryIslandBound(input, layer->getOutput(0));
+    if (twin != nullptr) {
+      return SetNchwTwin(op.Outputs()[0], layer->getOutput(0));
+    }
+    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
   Expected<void> LowerComparison(const Op& op) {
@@ -9318,7 +10080,19 @@ class TensorRtGraphBuilder {
     if (IsInt32Sign(op)) {
       return LowerInt32Sign(op);
     }
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    // Under FP16 islands LOGISTIC and TANH take an island value as it is:
+    // their result is at most 1 in magnitude. The other unary ops read FP32.
+    const bool bounded_activation = op.Code() == kLiteRtOpCodeTflTanh ||
+                                    op.Code() == kLiteRtOpCodeTflLogistic;
+    const HalfAware half_aware(this,
+                               bounded_activation && HasFloat32Result(op));
+    // NCHW twins: LOGISTIC and TANH of a twin are the twin of the result.
+    nvinfer1::ITensor* const twin =
+        bounded_activation ? NchwTwin(op.Inputs()[0]) : nullptr;
+    nvinfer1::ITensor* input = twin;
+    if (input == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(input, GetTensor(op.Inputs()[0]));
+    }
     // Rotary angles reach whole radians at long positions; take them in FP32.
     // The result is in [-1, 1] and SetOutputTensor narrows it as usual.
     const bool exact_trig = (op.Code() == kLiteRtOpCodeTflSin ||
@@ -9336,6 +10110,13 @@ class TensorRtGraphBuilder {
       if (layer == nullptr || layer->getOutput(0) == nullptr) {
         return Error(kLiteRtStatusErrorCompilation,
                      "Failed to add TensorRT activation layer");
+      }
+      if (fp16_islands_ &&
+          layer->getOutput(0)->getType() == nvinfer1::DataType::kHALF) {
+        island_bounds_[layer->getOutput(0)] = 1.0f;
+      }
+      if (twin != nullptr) {
+        return SetNchwTwin(op.Outputs()[0], layer->getOutput(0));
       }
       return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
     }
@@ -9434,7 +10215,8 @@ class TensorRtGraphBuilder {
 
   Expected<void> LowerQuantize(const Op& op) {
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
-    if (Fp16ActivationsEnabled()) {
+    if (Fp16ActivationsEnabled() &&
+        op.Outputs()[0].ElementType() != litert::ElementType::Float8E4M3FN) {
       // Values already flow as FP16 reals; a (re)quantize only clamps to the
       // output tensor's representable range.
       nvinfer1::ITensor* out = input;
@@ -9456,16 +10238,33 @@ class TensorRtGraphBuilder {
                             op.Outputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto trt_type,
                             ConvertDataType(output_type.ElementType()));
+    if (trt_type == nvinfer1::DataType::kFP8) {
+      LITERT_ASSIGN_OR_RETURN(input,
+                              AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+    }
     LITERT_ASSIGN_OR_RETURN(
         auto* out, AddQuantizeTensor(input, op.Outputs()[0], trt_type));
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
   Expected<void> LowerDequantize(const Op& op) {
+    LITERT_ASSIGN_OR_RETURN(bool diffusion_fp16,
+                            IsDiffusionFloat16ConstantDequantize(op));
+    if (diffusion_fp16) {
+      LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+      if (input->getType() != nvinfer1::DataType::kHALF) {
+        return Error(
+            kLiteRtStatusErrorCompilation,
+            "Expected a TensorRT FP16 constant for FLOAT16 DEQUANTIZE");
+      }
+      dequantized_fp16_constants_[op.Outputs()[0].Get()] = input;
+      return {};
+    }
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     if (Fp16ActivationsEnabled() &&
         input->getType() != nvinfer1::DataType::kINT8 &&
-        input->getType() != nvinfer1::DataType::kINT4) {
+        input->getType() != nvinfer1::DataType::kINT4 &&
+        input->getType() != nvinfer1::DataType::kFP8) {
       // The value is already the dequantized FP16 real.
       return SetOutputTensor(op.Outputs()[0], input);
     }
@@ -9505,6 +10304,7 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerReshape(const Op& op) {
+    const HalfAware half_aware(this, HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     LITERT_ASSIGN_OR_RETURN(auto output_type,
                             op.Outputs()[0].RankedTensorType());
@@ -9519,6 +10319,7 @@ class TensorRtGraphBuilder {
     if (plugin_backed_tensors_.count(input) != 0) {
       plugin_backed_tensors_.insert(reshaped);
     }
+    CarryIslandBound(input, reshaped);
     return SetOutputTensor(op.Outputs()[0], reshaped);
   }
 
@@ -9564,7 +10365,19 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerSlice(const Op& op) {
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    // Under FP16 islands a slice at a constant offset takes an island value
+    // as it is; the gather of a run-time offset reads FP32.
+    const bool constant_begin =
+        static_cast<bool>(ReadInt32Constant(op.Inputs()[1]));
+    const HalfAware half_aware(this, constant_begin && HasFloat32Result(op));
+    // NCHW twins: a slice at a constant offset slices the twin, its begin and
+    // size in the order of the twin's axes.
+    nvinfer1::ITensor* const twin =
+        constant_begin ? NchwTwin(op.Inputs()[0]) : nullptr;
+    nvinfer1::ITensor* input = twin;
+    if (input == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(input, GetTensor(op.Inputs()[0]));
+    }
     LITERT_ASSIGN_OR_RETURN(auto input_type, op.Inputs()[0].RankedTensorType());
     LITERT_ASSIGN_OR_RETURN(auto output_type,
                             op.Outputs()[0].RankedTensorType());
@@ -9630,10 +10443,25 @@ class TensorRtGraphBuilder {
     for (int i = 0; i < rank; ++i) {
       start.d[i] = (*begin)[i];
     }
+    if (twin != nullptr) {
+      if (rank != 4) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "An NCHW twin of a tensor that is not of rank 4");
+      }
+      start =
+          nvinfer1::Dims{4, {start.d[0], start.d[3], start.d[1], start.d[2]}};
+      output_dims = nvinfer1::Dims{4,
+                                   {output_dims.d[0], output_dims.d[3],
+                                    output_dims.d[1], output_dims.d[2]}};
+    }
     auto* layer = network_->addSlice(*input, start, output_dims, stride);
     if (layer == nullptr || layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT slice layer");
+    }
+    CarryIslandBound(input, layer->getOutput(0));
+    if (twin != nullptr) {
+      return SetNchwTwin(op.Outputs()[0], layer->getOutput(0));
     }
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
@@ -13840,8 +14668,27 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerTranspose(const Op& op) {
-    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    const HalfAware half_aware(this, HasFloat32Result(op));
     LITERT_ASSIGN_OR_RETURN(auto perm, ReadInt32Constant(op.Inputs()[1]));
+    if (nchw_twins_) {
+      // NCHW twins: a transpose between the two layouts adds no layer.
+      const TwinTranspose twin_transpose =
+          ClassifyTwinTranspose(std::vector<int32_t>(perm.begin(), perm.end()));
+      if (twin_transpose == TwinTranspose::kToNchw) {
+        if (auto* twin = NchwTwin(op.Inputs()[0]); twin != nullptr) {
+          // NHWC to NCHW of a tensor held as its twin: the twin is the result.
+          tensor_map_[op.Outputs()[0].Get()] = twin;
+          return {};
+        }
+      } else if (twin_transpose == TwinTranspose::kToNhwc &&
+                 HasFloat32Result(op)) {
+        // NCHW to NHWC: the operand is the twin of the result.
+        LITERT_ASSIGN_OR_RETURN(auto* operand, GetTensor(op.Inputs()[0]));
+        nchw_twin_map_[op.Outputs()[0].Get()] = operand;
+        return {};
+      }
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
     if (perm.size() > nvinfer1::Dims::MAX_DIMS) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "Transpose permutation rank is too large");
@@ -13856,13 +14703,25 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT transpose layer");
     }
     layer->setFirstTranspose(trt_perm);
+    CarryIslandBound(input, layer->getOutput(0));
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
   Expected<void> LowerConcatenation(const Op& op) {
+    const HalfAware half_aware(this, HasFloat32Result(op));
+    // NCHW twins: operands that are all computed at run time and held as
+    // twins are concatenated as twins, on the axis of the twin.
+    bool on_twins = nchw_twins_ && !op.Inputs().empty();
+    for (const auto& input : op.Inputs()) {
+      on_twins = on_twins && !input.HasWeights() && NchwTwin(input) != nullptr;
+    }
     std::vector<nvinfer1::ITensor*> inputs;
     inputs.reserve(op.Inputs().size());
     for (const auto& input : op.Inputs()) {
+      if (on_twins) {
+        inputs.push_back(NchwTwin(input));
+        continue;
+      }
       LITERT_ASSIGN_OR_RETURN(auto* tensor, GetTensor(input));
       inputs.push_back(tensor);
     }
@@ -13874,7 +14733,8 @@ class TensorRtGraphBuilder {
       any_fp32 = any_fp32 || tensor->getType() == nvinfer1::DataType::kFLOAT;
       mixed = mixed || tensor->getType() != inputs[0]->getType();
     }
-    if (mixed && Fp16ActivationsEnabled()) {
+    // Under FP16 islands island values next to an FP32 one go to FP32.
+    if (mixed && (Fp16ActivationsEnabled() || fp16_islands_)) {
       const auto common =
           any_fp32 ? nvinfer1::DataType::kFLOAT : ModeFloatType();
       for (auto& tensor : inputs) {
@@ -13892,6 +14752,13 @@ class TensorRtGraphBuilder {
     const int rank = inputs.empty() ? 0 : inputs[0]->getDimensions().nbDims;
     if (axis < 0) {
       axis += rank;
+    }
+    if (on_twins) {
+      axis = NhwcAxisInNchw(axis);
+      if (axis < 0) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "A concatenation of NCHW twins on an axis beyond rank 4");
+      }
     }
     LITERT_ASSIGN_OR_RETURN(
         auto maybe_concat,
@@ -13916,6 +14783,24 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
     LITERT_ASSIGN_OR_RETURN(auto* out,
                             AddFusedActivation(concat_out, activation));
+    if (fp16_islands_ && out->getType() == nvinfer1::DataType::kHALF) {
+      // The largest of the operands' bounds, when every operand has one.
+      float bound = 0.0f;
+      bool bounded = !inputs.empty();
+      for (auto* tensor : inputs) {
+        const auto it = island_bounds_.find(tensor);
+        bounded = bounded && it != island_bounds_.end();
+        if (bounded) {
+          bound = std::max(bound, it->second);
+        }
+      }
+      if (bounded) {
+        island_bounds_[out] = bound;
+      }
+    }
+    if (on_twins) {
+      return SetNchwTwin(op.Outputs()[0], out);
+    }
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
@@ -14154,58 +15039,63 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
   }
 
-  // The product of a OneHotTableLookup: the rows its one-hot selects, by a
-  // gather. Each sum of the product has one term that is not a zero, the
-  // row's value, so the gather is exact. INT8 tables are kept as FP16 integers
-  // (exact) and scaled after the gather in FP32, as a dequantization does. An
-  // index outside [0, depth) selects no row (zeros), as in the one-hot.
-  Expected<void> LowerOneHotTableLookup(const Op& selector, const Op& op) {
-    const Tensor table = op.Inputs()[1];
-    LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
-    const auto table_dims = table_type.Layout().Dimensions();
-    const int32_t depth = table_dims[table_dims.size() - 2];
-    const int32_t columns = table_dims[table_dims.size() - 1];
+  // The constant of a lookup table [rows, columns] of the model (`what` names
+  // the lookup in an error): a FLOAT32 table as it is, an INT8 table as the
+  // FP16 integers of its values (exact), which the caller scales after the
+  // gather. The table stays in the plan, not among the refit constants
+  // (AddFloatConstant): refitting the vision export's two tables (47 MB) added
+  // seconds to every load of its engines.
+  Expected<nvinfer1::ITensor*> AddLookupTableConstant(const Tensor& table,
+                                                      int32_t rows,
+                                                      int32_t columns,
+                                                      const std::string& what) {
     const bool quantized = table.ElementType() == litert::ElementType::Int8;
-    std::vector<float> values(static_cast<size_t>(depth) * columns);
+    const size_t elements = static_cast<size_t>(rows) * columns;
     const auto bytes = table.Weights().Bytes();
-    if (bytes.size() != values.size() * (quantized ? 1 : sizeof(float))) {
+    if (bytes.size() != elements * (quantized ? 1 : sizeof(float))) {
       return Error(kLiteRtStatusErrorInvalidArgument,
-                   "Unexpected one-hot lookup table size");
+                   "Unexpected " + what + " table size");
     }
-    if (quantized) {
-      for (size_t i = 0; i < values.size(); ++i) {
-        values[i] = static_cast<float>(static_cast<int8_t>(bytes[i]));
-      }
-    } else {
-      std::memcpy(values.data(), bytes.data(), bytes.size());
-    }
-    // The table stays in the plan, not among the refit constants
-    // (AddFloatConstant): refitting the vision export's two tables (47 MB)
-    // added seconds to every load of its engines.
-    const nvinfer1::DataType table_type_trt =
-        quantized ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT;
-    owned_weights_.emplace_back(values.size() *
+    owned_weights_.emplace_back(elements *
                                 (quantized ? sizeof(uint16_t) : sizeof(float)));
     if (quantized) {
-      auto* half_data =
-          reinterpret_cast<uint16_t*>(owned_weights_.back().data());
-      for (size_t i = 0; i < values.size(); ++i) {
-        half_data[i] = Fp32ToFp16Bits(values[i]);
-      }
+      ConvertInt8ToFp16IntegerBits(
+          reinterpret_cast<const int8_t*>(bytes.data()), elements,
+          reinterpret_cast<uint16_t*>(owned_weights_.back().data()));
     } else {
-      std::memcpy(owned_weights_.back().data(), values.data(),
-                  owned_weights_.back().size());
+      std::memcpy(owned_weights_.back().data(), bytes.data(), bytes.size());
     }
     auto* table_layer = network_->addConstant(
-        nvinfer1::Dims{2, {depth, columns}},
-        nvinfer1::Weights{table_type_trt, owned_weights_.back().data(),
-                          static_cast<int64_t>(values.size())});
+        nvinfer1::Dims{2, {rows, columns}},
+        nvinfer1::Weights{
+            quantized ? nvinfer1::DataType::kHALF : nvinfer1::DataType::kFLOAT,
+            owned_weights_.back().data(), static_cast<int64_t>(elements)});
     if (table_layer == nullptr || table_layer->getOutput(0) == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add the one-hot lookup's table");
+                   "Failed to add the " + what + "'s table");
     }
-    nvinfer1::ITensor* table_tensor = table_layer->getOutput(0);
-    LITERT_ASSIGN_OR_RETURN(auto* indices, GetTensor(selector.Inputs()[0]));
+    return table_layer->getOutput(0);
+  }
+
+  // The rows a lookup gathers, and what it knows of their indices.
+  struct ClampedRowGather {
+    // The rows of the table at `clamped`: [index dims..., columns].
+    nvinfer1::ITensor* rows = nullptr;
+    // The indices, one outside [0, depth) moved to the nearest end of it.
+    nvinfer1::ITensor* clamped = nullptr;
+    // Whether each index was in [0, depth): kBOOL, of the indices' shape.
+    nvinfer1::ITensor* in_range = nullptr;
+  };
+
+  // Gathers the rows of `table` [depth, columns] at `indices` (kINT32, of any
+  // static shape). The indices are clamped first: of an index out of range
+  // TensorRT says only that a gather stores zero for it, and it reads a
+  // negative one from the end. AddZeroRowsOutOfRange makes the rows of those
+  // indices zeros.
+  Expected<ClampedRowGather> AddClampedRowGather(nvinfer1::ITensor* table,
+                                                 nvinfer1::ITensor* indices,
+                                                 int32_t depth,
+                                                 const std::string& what) {
     const nvinfer1::Dims index_dims = indices->getDimensions();
     nvinfer1::Dims ones{};
     ones.nbDims = index_dims.nbDims;
@@ -14232,18 +15122,74 @@ class TensorRtGraphBuilder {
             ? nullptr
             : network_->addElementWise(*clamped->getOutput(0), *indices,
                                        nvinfer1::ElementWiseOperation::kEQUAL);
-    auto* gather =
-        clamped == nullptr
-            ? nullptr
-            : network_->addGather(*table_tensor, *clamped->getOutput(0), 0);
+    auto* gather = clamped == nullptr
+                       ? nullptr
+                       : network_->addGather(*table, *clamped->getOutput(0), 0);
     if (in_range == nullptr || gather == nullptr) {
       return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add TensorRT one-hot lookup layers");
+                   "Failed to add TensorRT " + what + " layers");
     }
-    nvinfer1::ITensor* rows = gather->getOutput(0);
-    nvinfer1::Dims row_dims = ones;
-    row_dims.nbDims = index_dims.nbDims + 1;
-    row_dims.d[index_dims.nbDims] = columns;
+    ClampedRowGather result;
+    result.rows = gather->getOutput(0);
+    result.clamped = clamped->getOutput(0);
+    result.in_range = in_range->getOutput(0);
+    return result;
+  }
+
+  // `rows` [index dims..., columns] with zeros in the rows whose index was
+  // not `in_range` (AddClampedRowGather).
+  Expected<nvinfer1::ITensor*> AddZeroRowsOutOfRange(
+      nvinfer1::ITensor* rows, nvinfer1::ITensor* in_range,
+      const std::string& what) {
+    const nvinfer1::Dims index_dims = in_range->getDimensions();
+    auto* condition = network_->addShuffle(*in_range);
+    if (condition == nullptr || condition->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to shape the " + what + "'s index check");
+    }
+    nvinfer1::Dims condition_dims = index_dims;
+    condition_dims.nbDims = index_dims.nbDims + 1;
+    condition_dims.d[index_dims.nbDims] = 1;
+    condition->setReshapeDimensions(condition_dims);
+    const float zero_value = 0.0f;
+    nvinfer1::Dims zero_dims{};
+    zero_dims.nbDims = index_dims.nbDims + 1;
+    for (int i = 0; i < zero_dims.nbDims; ++i) {
+      zero_dims.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zero_rows,
+        AddFloatConstant(absl::MakeConstSpan(&zero_value, 1), zero_dims,
+                         "lookup_zero_rows", rows->getType()));
+    auto* select =
+        network_->addSelect(*condition->getOutput(0), *rows, *zero_rows);
+    if (select == nullptr || select->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the " + what + "'s select");
+    }
+    return select->getOutput(0);
+  }
+
+  // The product of a OneHotTableLookup: the rows its one-hot selects, by a
+  // gather. Each sum of the product has one term that is not a zero, the
+  // row's value, so the gather is exact. INT8 tables are kept as FP16 integers
+  // (exact) and scaled after the gather in FP32, as a dequantization does. An
+  // index outside [0, depth) selects no row (zeros), as in the one-hot.
+  Expected<void> LowerOneHotTableLookup(const Op& selector, const Op& op) {
+    const std::string what = "one-hot lookup";
+    const Tensor table = op.Inputs()[1];
+    LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
+    const auto table_dims = table_type.Layout().Dimensions();
+    const int32_t depth = table_dims[table_dims.size() - 2];
+    const int32_t columns = table_dims[table_dims.size() - 1];
+    const bool quantized = table.ElementType() == litert::ElementType::Int8;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* table_tensor,
+        AddLookupTableConstant(table, depth, columns, what));
+    LITERT_ASSIGN_OR_RETURN(auto* indices, GetTensor(selector.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(
+        auto gathered, AddClampedRowGather(table_tensor, indices, depth, what));
+    nvinfer1::ITensor* rows = gathered.rows;
     if (quantized) {
       LITERT_ASSIGN_OR_RETURN(rows,
                               AddCastTensor(rows, nvinfer1::DataType::kFLOAT));
@@ -14255,6 +15201,12 @@ class TensorRtGraphBuilder {
         std::fill(scales.begin(), scales.end(),
                   table.PerTensorQuantization().scale);
       }
+      nvinfer1::Dims row_dims{};
+      row_dims.nbDims = indices->getDimensions().nbDims + 1;
+      for (int i = 0; i < row_dims.nbDims; ++i) {
+        row_dims.d[i] = 1;
+      }
+      row_dims.d[row_dims.nbDims - 1] = columns;
       LITERT_ASSIGN_OR_RETURN(
           auto* scale_tensor,
           AddFloatConstant(
@@ -14268,30 +15220,83 @@ class TensorRtGraphBuilder {
       }
       rows = scaled->getOutput(0);
     }
-    auto* condition = network_->addShuffle(*in_range->getOutput(0));
-    if (condition == nullptr || condition->getOutput(0) == nullptr) {
-      return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to shape the one-hot lookup's index check");
-    }
-    nvinfer1::Dims condition_dims = index_dims;
-    condition_dims.nbDims = index_dims.nbDims + 1;
-    condition_dims.d[index_dims.nbDims] = 1;
-    condition->setReshapeDimensions(condition_dims);
-    const float zero_value = 0.0f;
-    nvinfer1::Dims zero_dims = ones;
-    zero_dims.nbDims = index_dims.nbDims + 1;
-    zero_dims.d[index_dims.nbDims] = 1;
     LITERT_ASSIGN_OR_RETURN(
-        auto* zero_rows,
-        AddFloatConstant(absl::MakeConstSpan(&zero_value, 1), zero_dims,
-                         "lookup_zero_rows", rows->getType()));
-    auto* select =
-        network_->addSelect(*condition->getOutput(0), *rows, *zero_rows);
-    if (select == nullptr || select->getOutput(0) == nullptr) {
-      return Error(kLiteRtStatusErrorCompilation,
-                   "Failed to add the one-hot lookup's select");
+        rows, AddZeroRowsOutOfRange(rows, gathered.in_range, what));
+    return SetOutputTensor(op.Outputs()[0], rows);
+  }
+
+  // EMBEDDING_LOOKUP under the diffusion partition policy
+  // (DiffusionEmbeddingLookupKindOf): TensorRT layers only, where
+  // LowerEmbeddingLookup gathers with a CUDA plugin. The construction of
+  // LowerOneHotTableLookup with a scale per row instead of per column:
+  //   rows = Gather(table, clamp(ids))    FP32, or the FP16 integers of INT8
+  //   rows = Cast(rows, FP32) * scale     an INT8 table; with a scale per row,
+  //                                       scale = Gather(scales, clamp(ids))
+  //   out  = Select(ids in range, rows, 0)
+  // float(q) * scale is the one FP32 multiply of the TFLite kernel. Where that
+  // kernel fails the invoke for an id outside [0, rows), this yields a row of
+  // zeros.
+  Expected<void> LowerDiffusionEmbeddingLookup(const Op& op) {
+    const auto kind = DiffusionEmbeddingLookupKindOf(op);
+    if (!kind.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "EMBEDDING_LOOKUP has no lowering under the diffusion "
+                   "policy");
     }
-    return SetOutputTensor(op.Outputs()[0], select->getOutput(0));
+    const std::string what = "embedding lookup";
+    const Tensor table = op.Inputs()[1];
+    LITERT_ASSIGN_OR_RETURN(auto table_type, table.RankedTensorType());
+    const auto table_dims = table_type.Layout().Dimensions();
+    const int32_t rows = table_dims[0];
+    const int32_t columns = table_dims[1];
+    const std::string suffix = "_" + std::to_string(table.TensorIndex());
+    LITERT_ASSIGN_OR_RETURN(auto* table_tensor,
+                            AddLookupTableConstant(table, rows, columns, what));
+    LITERT_ASSIGN_OR_RETURN(auto* ids, GetTensor(op.Inputs()[0]));
+    LITERT_ASSIGN_OR_RETURN(ids,
+                            AddCastTensor(ids, nvinfer1::DataType::kINT32));
+    LITERT_ASSIGN_OR_RETURN(auto gathered,
+                            AddClampedRowGather(table_tensor, ids, rows, what));
+    nvinfer1::ITensor* out = gathered.rows;
+    if (*kind != EmbeddingTableKind::kFloat32) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      nvinfer1::ITensor* scale = nullptr;
+      if (*kind == EmbeddingTableKind::kInt8PerRow) {
+        const auto q = table.PerChannelQuantization();
+        LITERT_ASSIGN_OR_RETURN(
+            auto* scales, AddFloatConstant(absl::MakeConstSpan(q.scales, rows),
+                                           nvinfer1::Dims{2, {rows, 1}},
+                                           "embedding_lookup_scales" + suffix));
+        auto* row_scales = network_->addGather(*scales, *gathered.clamped, 0);
+        if (row_scales == nullptr || row_scales->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to gather the embedding lookup's scales");
+        }
+        scale = row_scales->getOutput(0);
+      } else {
+        const float value = table.PerTensorQuantization().scale;
+        LITERT_ASSIGN_OR_RETURN(
+            scale, AddFloatConstant(absl::MakeConstSpan(&value, 1),
+                                    nvinfer1::Dims{2, {1, 1}},
+                                    "embedding_lookup_scale" + suffix));
+      }
+      auto* scaled = network_->addElementWise(
+          *out, *scale, nvinfer1::ElementWiseOperation::kPROD);
+      if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to scale the embedding lookup's rows");
+      }
+      out = scaled->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        out, AddZeroRowsOutOfRange(out, gathered.in_range, what));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion embedding lookup: table=%u "
+               "[%d, %d] kind=%s",
+               table.TensorIndex(), rows, columns,
+               EmbeddingTableKindName(*kind));
+    return SetOutputTensor(op.Outputs()[0], out);
   }
 
   Expected<void> LowerBatchMatmul(const Op& op) {
@@ -14300,7 +15305,14 @@ class TensorRtGraphBuilder {
         IsOneHotTableLookupProduct(op)) {
       return LowerOneHotTableLookup(*selector, op);
     }
-    LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(op.Inputs()[0]));
+    const bool half_scores_p2 = half_scores_p2_ops_.count(op.Get()) != 0;
+    nvinfer1::ITensor* lhs = nullptr;
+    if (half_scores_p2) {
+      const HalfAware half_aware(this);
+      LITERT_ASSIGN_OR_RETURN(lhs, GetTensor(op.Inputs()[0]));
+    } else {
+      LITERT_ASSIGN_OR_RETURN(lhs, GetTensor(op.Inputs()[0]));
+    }
     LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(op.Inputs()[1]));
     bool adj_x = false;
     bool adj_y = false;
@@ -14311,6 +15323,39 @@ class TensorRtGraphBuilder {
     if (adj_y && transposed_caches_.find(op.Inputs()[1].Get()) !=
                      transposed_caches_.end()) {
       adj_y = false;  // The value cache is already [B, H, S, D].
+    }
+    Fp16AttentionBatchMatmulFacts attn_facts;
+    attn_facts.lhs_runtime_float32 =
+        !op.Inputs()[0].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[0].Get()) == 0 &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32;
+    attn_facts.rhs_runtime_float32 =
+        !op.Inputs()[1].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[1].Get()) == 0 &&
+        op.Inputs()[1].ElementType() == litert::ElementType::Float32;
+    attn_facts.output_float32 =
+        op.Outputs()[0].ElementType() == litert::ElementType::Float32;
+    const bool fp16_attention =
+        UseDiffusionFp16AttentionBatchMatmul(
+            std::getenv(kPartitionPolicyEnv), Fp16ActivationsEnabled(),
+            std::getenv(kDiffusionFp16AttentionEnv), attn_facts) &&
+        (lhs->getType() == nvinfer1::DataType::kFLOAT ||
+         (half_scores_p2 && lhs->getType() == nvinfer1::DataType::kHALF)) &&
+        rhs->getType() == nvinfer1::DataType::kFLOAT;
+    int shift = 0;
+    if (fp16_attention) {
+      shift = DiffusionGemmShift(nvinfer1::DataType::kHALF);
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            rhs, AddFp32ScalarMultiply(
+                     rhs, std::ldexp(1.0f, -shift),
+                     "diffusion_attn_preshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+      LITERT_ASSIGN_OR_RETURN(lhs,
+                              AddCastTensor(lhs, nvinfer1::DataType::kHALF));
+      LITERT_ASSIGN_OR_RETURN(rhs,
+                              AddCastTensor(rhs, nvinfer1::DataType::kHALF));
     }
     // Operands may arrive in different float precisions (e.g. BF16
     // probabilities from a runtime_bmm chain against FP16 chunk values) and in
@@ -14329,7 +15374,19 @@ class TensorRtGraphBuilder {
       return Error(kLiteRtStatusErrorCompilation,
                    "Failed to add TensorRT batch matmul layer");
     }
-    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
+    nvinfer1::ITensor* out = layer->getOutput(0);
+    if (fp16_attention) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            out, AddFp32ScalarMultiply(
+                     out, std::ldexp(1.0f, shift),
+                     "diffusion_attn_postshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+    }
+    return SetOutputTensor(op.Outputs()[0], out);
   }
 
   Expected<void> FinishFullyConnected(const Op& op, nvinfer1::ITensor* out,
@@ -14363,12 +15420,3055 @@ class TensorRtGraphBuilder {
     return SetOutputTensor(op.Outputs()[0], out);
   }
 
+  // The element type of the products of the diffusion policy
+  // (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE, diffusion_lowering.h).
+  static DiffusionActivations CurrentDiffusionActivations() {
+    if (!Fp16ActivationsEnabled()) {
+      return DiffusionActivations::kFloat32;
+    }
+    return ModeFloatType() == nvinfer1::DataType::kBF16
+               ? DiffusionActivations::kBf16
+               : DiffusionActivations::kFp16;
+  }
+
+  static nvinfer1::DataType DiffusionGemmDataType() {
+    const char* value = std::getenv(kDiffusionGemmTypeEnv);
+    const DiffusionGemmTypeChoice choice = ParseDiffusionGemmType(value);
+    if (!choice.recognized) {
+      static const bool warned = [value] {
+        LITERT_LOG(
+            LITERT_WARNING,
+            "Ignoring %s=%s: expected fp16, bf16, or fp32; using the default",
+            kDiffusionGemmTypeEnv, value);
+        return true;
+      }();
+      (void)warned;
+    }
+    switch (ResolveDiffusionGemmType(choice, CurrentDiffusionActivations())) {
+      case DiffusionGemmType::kBf16:
+        return nvinfer1::DataType::kBF16;
+      case DiffusionGemmType::kFp32:
+        return nvinfer1::DataType::kFLOAT;
+      case DiffusionGemmType::kFp16:
+        return nvinfer1::DataType::kHALF;
+    }
+    return nvinfer1::DataType::kHALF;
+  }
+
+  // The power-of-two pre/post shift around FP16 products with FP32 activations
+  // (LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT, diffusion_lowering.h).
+  int DiffusionGemmShift(nvinfer1::DataType product_type) {
+    const char* value = std::getenv(kDiffusionGemmShiftEnv);
+    const DiffusionGemmShiftChoice choice = ParseDiffusionGemmShift(value);
+    if (!choice.recognized && !warned_gemm_shift_) {
+      LITERT_LOG(LITERT_WARNING,
+                 "Ignoring %s=%s: expected an integer in 0..%d; using the "
+                 "default (%d)",
+                 kDiffusionGemmShiftEnv, value, kMaxDiffusionGemmShift,
+                 kDefaultDiffusionGemmShift);
+      warned_gemm_shift_ = true;
+    }
+    DiffusionGemmType gemm_type = DiffusionGemmType::kFp16;
+    if (product_type == nvinfer1::DataType::kBF16) {
+      gemm_type = DiffusionGemmType::kBf16;
+    } else if (product_type == nvinfer1::DataType::kFLOAT) {
+      gemm_type = DiffusionGemmType::kFp32;
+    }
+    return ResolveDiffusionGemmShift(choice, gemm_type,
+                                     CurrentDiffusionActivations());
+  }
+
+  Expected<nvinfer1::ITensor*> AddFp32ScalarMultiply(nvinfer1::ITensor* tensor,
+                                                     float scale,
+                                                     const std::string& name) {
+    const int rank = tensor->getDimensions().nbDims;
+    if (rank < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for FP32 scalar scaling");
+    }
+    nvinfer1::Dims scalar_dims{};
+    scalar_dims.nbDims = rank;
+    for (int i = 0; i < rank; ++i) {
+      scalar_dims.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scalar,
+        AddFloatConstant(absl::MakeConstSpan(&scale, 1), scalar_dims, name,
+                         nvinfer1::DataType::kFLOAT));
+    auto* layer = network_->addElementWise(
+        *tensor, *scalar, nvinfer1::ElementWiseOperation::kPROD);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT FP32 scalar scaling layer");
+    }
+    return layer->getOutput(0);
+  }
+
+  // Emulates XNNPack per-row dynamic int8 input quantization in FP32 over the
+  // last dimension of `input`, returning integer-valued k (|k| <= 255) and the
+  // per-row post-scale (1 / inv_scale) with keepdims on the last axis.
+  struct HybridInputQuantized {
+    nvinfer1::ITensor* quantized = nullptr;
+    nvinfer1::ITensor* row_scale = nullptr;
+  };
+
+  Expected<HybridInputQuantized> AddHybridInputQuantization(
+      nvinfer1::ITensor* input, uint32_t tensor_index) {
+    LITERT_ASSIGN_OR_RETURN(input,
+                            AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+    if (auto it = hybrid_quantized_inputs_.find(input);
+        it != hybrid_quantized_inputs_.end()) {
+      return it->second;
+    }
+    const auto dims = input->getDimensions();
+    if (dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Hybrid input quantization requires a ranked tensor");
+    }
+    const uint32_t last_axis = uint32_t{1} << (dims.nbDims - 1);
+    nvinfer1::Dims scalar_dims{};
+    scalar_dims.nbDims = dims.nbDims;
+    for (int i = 0; i < dims.nbDims; ++i) {
+      scalar_dims.d[i] = 1;
+    }
+    const std::string prefix =
+        "diffusion_hybrid_in_" + std::to_string(tensor_index) + "_";
+    const auto make_scalar =
+        [&](float v, const char* tag) -> Expected<nvinfer1::ITensor*> {
+      return AddFloatConstant(absl::MakeConstSpan(&v, 1), scalar_dims,
+                              prefix + tag, nvinfer1::DataType::kFLOAT);
+    };
+    const auto add_ew =
+        [&](nvinfer1::ITensor* a, nvinfer1::ITensor* b,
+            nvinfer1::ElementWiseOperation op_type)
+        -> Expected<nvinfer1::ITensor*> {
+      auto* layer = network_->addElementWise(*a, *b, op_type);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT hybrid input elementwise layer");
+      }
+      return layer->getOutput(0);
+    };
+    const auto add_select =
+        [&](nvinfer1::ITensor* cond, nvinfer1::ITensor* then_val,
+            nvinfer1::ITensor* else_val) -> Expected<nvinfer1::ITensor*> {
+      auto* layer = network_->addSelect(*cond, *then_val, *else_val);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT hybrid input select layer");
+      }
+      return layer->getOutput(0);
+    };
+    const auto add_round =
+        [&](nvinfer1::ITensor* x) -> Expected<nvinfer1::ITensor*> {
+      auto* layer = network_->addUnary(*x, nvinfer1::UnaryOperation::kROUND);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT hybrid input round layer");
+      }
+      return layer->getOutput(0);
+    };
+
+    auto* min_layer = network_->addReduce(
+        *input, nvinfer1::ReduceOperation::kMIN, last_axis,
+        /*keepDimensions=*/true);
+    auto* max_layer = network_->addReduce(
+        *input, nvinfer1::ReduceOperation::kMAX, last_axis,
+        /*keepDimensions=*/true);
+    if (min_layer == nullptr || min_layer->getOutput(0) == nullptr ||
+        max_layer == nullptr || max_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT hybrid input min/max reductions");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* c_zero, make_scalar(0.0f, "zero"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_one, make_scalar(1.0f, "one"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_255, make_scalar(255.0f, "255"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_qmin, make_scalar(-128.0f, "qmin"));
+    LITERT_ASSIGN_OR_RETURN(auto* c_qmax, make_scalar(127.0f, "qmax"));
+
+    LITERT_ASSIGN_OR_RETURN(
+        auto* rmin, add_ew(min_layer->getOutput(0), c_zero,
+                           nvinfer1::ElementWiseOperation::kMIN));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* rmax, add_ew(max_layer->getOutput(0), c_zero,
+                           nvinfer1::ElementWiseOperation::kMAX));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* eq, add_ew(rmin, rmax, nvinfer1::ElementWiseOperation::kEQUAL));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* range, add_ew(rmax, rmin, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(auto* safe_range, add_select(eq, c_255, range));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* inv,
+        add_ew(c_255, safe_range, nvinfer1::ElementWiseOperation::kDIV));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* descaled_min,
+        add_ew(rmin, inv, nvinfer1::ElementWiseOperation::kPROD));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* descaled_max,
+        add_ew(rmax, inv, nvinfer1::ElementWiseOperation::kPROD));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* err_min,
+        add_ew(c_qmin, descaled_min, nvinfer1::ElementWiseOperation::kSUM));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* err_max,
+        add_ew(c_qmax, descaled_max, nvinfer1::ElementWiseOperation::kSUM));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* err_sum,
+        add_ew(err_min, err_max, nvinfer1::ElementWiseOperation::kSUM));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* use_min,
+        add_ew(err_sum, c_zero, nvinfer1::ElementWiseOperation::kGREATER));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_min,
+        add_ew(c_qmin, descaled_min, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_max,
+        add_ew(c_qmax, descaled_max, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(auto* zp_raw, add_select(use_min, zp_min, zp_max));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_lo,
+        add_ew(zp_raw, c_qmin, nvinfer1::ElementWiseOperation::kMAX));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zp_clamped,
+        add_ew(zp_lo, c_qmax, nvinfer1::ElementWiseOperation::kMIN));
+    LITERT_ASSIGN_OR_RETURN(auto* zp, add_round(zp_clamped));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* lo, add_ew(c_qmin, zp, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* hi, add_ew(c_qmax, zp, nvinfer1::ElementWiseOperation::kSUB));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scaled_x,
+        add_ew(input, inv, nvinfer1::ElementWiseOperation::kPROD));
+    LITERT_ASSIGN_OR_RETURN(auto* rounded_x, add_round(scaled_x));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* k_lo,
+        add_ew(rounded_x, lo, nvinfer1::ElementWiseOperation::kMAX));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* k, add_ew(k_lo, hi, nvinfer1::ElementWiseOperation::kMIN));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* row_scale,
+        add_ew(c_one, inv, nvinfer1::ElementWiseOperation::kDIV));
+
+    HybridInputQuantized result{k, row_scale};
+    hybrid_quantized_inputs_.emplace(input, result);
+    return result;
+  }
+
+  Expected<nvinfer1::ITensor*> ApplyHybridRowScale(
+      nvinfer1::ITensor* out, nvinfer1::ITensor* row_scale) {
+    LITERT_ASSIGN_OR_RETURN(out,
+                            AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+    const auto out_dims = out->getDimensions();
+    if (out_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Hybrid row scale requires a ranked output tensor");
+    }
+    nvinfer1::Dims target_dims = out_dims;
+    target_dims.d[target_dims.nbDims - 1] = 1;
+    const auto scale_dims = row_scale->getDimensions();
+    bool same_shape = scale_dims.nbDims == target_dims.nbDims;
+    for (int i = 0; same_shape && i < target_dims.nbDims; ++i) {
+      same_shape = scale_dims.d[i] == target_dims.d[i];
+    }
+    if (!same_shape) {
+      LITERT_ASSIGN_OR_RETURN(row_scale, ReshapeTensor(row_scale, target_dims));
+    }
+    auto* scaled = network_->addElementWise(
+        *out, *row_scale, nvinfer1::ElementWiseOperation::kPROD);
+    if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to apply hybrid input per-row scale");
+    }
+    return scaled->getOutput(0);
+  }
+
+  // Completes a diffusion-policy FULLY_CONNECTED whose weights [rows, columns]
+  // are already in `product_type` (FP16 or BF16), keeping the weight input
+  // untouched ahead of MatrixMultiply so TensorRT can fuse weight-only
+  // dequantization. When `product_type` is FP16, activations are FP32, and
+  // shift k > 0, scales input by 2^-k in FP32 before the cast to FP16 and
+  // scales the result by 2^k in FP32 after the cast back, then applies bias
+  // and fused activation. When k == 0, adds no scaling layers.
+  Expected<void> LowerDiffusionProductFullyConnected(
+      const Op& op, nvinfer1::ITensor* weights, nvinfer1::DataType product_type,
+      int64_t expected_columns, bool allow_hybrid_inputs = false) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    const auto input_dims = input->getDimensions();
+    if (input_dims.nbDims < 1 ||
+        input_dims.d[input_dims.nbDims - 1] != expected_columns) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Fully connected weights do not match the activation");
+    }
+    nvinfer1::ITensor* hybrid_row_scale = nullptr;
+    if (allow_hybrid_inputs &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32 &&
+        UseDiffusionHybridInputs(std::getenv(kPartitionPolicyEnv),
+                                 Fp16ActivationsEnabled(),
+                                 std::getenv(kDiffusionHybridInputsEnv))) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto hybrid,
+          AddHybridInputQuantization(input, op.Inputs()[0].TensorIndex()));
+      input = hybrid.quantized;
+      hybrid_row_scale = hybrid.row_scale;
+    }
+    const int shift = DiffusionGemmShift(product_type);
+    if (shift > 0) {
+      LITERT_ASSIGN_OR_RETURN(input,
+                              AddCastTensor(input, nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          input, AddFp32ScalarMultiply(
+                     input, std::ldexp(1.0f, -shift),
+                     "diffusion_gemm_preshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+    }
+    LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, product_type));
+    // The activation is flattened rather than the weights expanded: a reshape
+    // between the weight constant/dequantize and the product keeps TensorRT
+    // from fusing the two (LowerFullyConnected).
+    const bool flatten_input = input_dims.nbDims != 2;
+    nvinfer1::ITensor* matmul_input = input;
+    if (flatten_input) {
+      nvinfer1::Dims flat{};
+      flat.nbDims = 2;
+      flat.d[0] = 1;
+      for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+        flat.d[0] *= input_dims.d[i];
+      }
+      flat.d[1] = expected_columns;
+      LITERT_ASSIGN_OR_RETURN(matmul_input, ReshapeTensor(input, flat));
+    }
+    auto* product = network_->addMatrixMultiply(
+        *matmul_input, nvinfer1::MatrixOperation::kNONE, *weights,
+        nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (product == nullptr || product->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT diffusion fully connected product");
+    }
+    nvinfer1::ITensor* out = product->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    if (flatten_input) {
+      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
+    }
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    if (shift > 0) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          out, AddFp32ScalarMultiply(
+                   out, std::ldexp(1.0f, shift),
+                   "diffusion_gemm_postshift_" +
+                       std::to_string(op.Outputs()[0].TensorIndex())));
+    }
+    if (hybrid_row_scale != nullptr) {
+      LITERT_ASSIGN_OR_RETURN(out, ApplyHybridRowScale(out, hybrid_row_scale));
+    }
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
+    if (op.Inputs().size() == 3) {
+      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, result_type));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
+      auto* sum = network_->addElementWise(
+          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT fully connected bias layer");
+      }
+      out = sum->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // FULLY_CONNECTED over blockwise INT4 weights with TensorRT layers only
+  // (NativeBlockwiseFullyConnected): the INT4 constant [rows, columns], a
+  // dequantize with the model's scales [rows, columns / block] along the
+  // columns, and the product of the activation, flattened to [M, columns],
+  // with the transpose of the result (LowerDiffusionProductFullyConnected).
+  Expected<void> LowerNativeBlockwiseFullyConnected(
+      const Op& op, const NativeBlockwiseInt4& match,
+      const std::vector<float>& block_scales) {
+    const nvinfer1::DataType product_type = DiffusionGemmDataType();
+    if (UseDiffusionFoldInt4Weights(
+            std::getenv(kPartitionPolicyEnv),
+            std::getenv(kDiffusionFoldInt4WeightsEnv))) {
+      const Tensor w_tensor = op.Inputs()[1];
+      const auto raw_bytes = w_tensor.Weights().Bytes();
+      const size_t weight_count =
+          static_cast<size_t>(match.rows) * static_cast<size_t>(match.columns);
+      std::vector<uint8_t> folded(weight_count * sizeof(uint16_t));
+      if (FoldBlockwiseInt4ToFp16Bits(
+              reinterpret_cast<const uint8_t*>(raw_bytes.data()), match.rows,
+              match.columns, match.block, block_scales.data(),
+              reinterpret_cast<uint16_t*>(folded.data()))) {
+        owned_weights_.push_back(std::move(folded));
+        nvinfer1::Dims w_dims{};
+        w_dims.nbDims = 2;
+        w_dims.d[0] = match.rows;
+        w_dims.d[1] = match.columns;
+        nvinfer1::Weights w_trt{nvinfer1::DataType::kHALF,
+                                owned_weights_.back().data(),
+                                static_cast<int64_t>(weight_count)};
+        auto* w_const = network_->addConstant(w_dims, w_trt);
+        if (w_const == nullptr || w_const->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add TensorRT folded INT4 weight constant");
+        }
+        w_const->getOutput(0)->setName(
+            KeepName(UniqueName("diffusion_folded_int4_w_" +
+                                std::to_string(w_tensor.TensorIndex()))));
+        LITERT_ASSIGN_OR_RETURN(
+            auto* matmul_weights,
+            AddCastTensor(w_const->getOutput(0), product_type));
+        ++folded_int4_fcs_;
+        return LowerDiffusionProductFullyConnected(
+            op, matmul_weights, product_type, match.columns,
+            /*allow_hybrid_inputs=*/true);
+      }
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(op.Inputs()[1]));
+    if (weights->getType() != nvinfer1::DataType::kINT4) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Blockwise INT4 weights are not an INT4 TensorRT constant");
+    }
+    nvinfer1::Dims scale_dims{};
+    scale_dims.nbDims = 2;
+    scale_dims.d[0] = match.rows;
+    scale_dims.d[1] = match.columns / match.block;
+    // TensorRT blockwise INT4 IDequantize requires a 16-bit output; in
+    // diagnostic fp32 mode dequantize into FP16 first and cast to FP32 so the
+    // INT4 weights stay packed and the product accumulates in FP32.
+    const nvinfer1::DataType dequant_type =
+        product_type == nvinfer1::DataType::kFLOAT ? nvinfer1::DataType::kHALF
+                                                   : product_type;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scale,
+        AddFloatConstant(absl::MakeConstSpan(block_scales), scale_dims,
+                         "diffusion_block_scale_tensor_" +
+                             std::to_string(op.Inputs()[1].TensorIndex()),
+                         dequant_type));
+    auto* dequantize = network_->addDequantize(*weights, *scale, dequant_type);
+    if (dequantize == nullptr || dequantize->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT block-scaled dequantize layer");
+    }
+    dequantize->setAxis(1);
+    LITERT_ASSIGN_OR_RETURN(
+        auto* matmul_weights,
+        AddCastTensor(dequantize->getOutput(0), product_type));
+    return LowerDiffusionProductFullyConnected(
+        op, matmul_weights, product_type, match.columns,
+        /*allow_hybrid_inputs=*/true);
+  }
+
+  struct Int8ProductPlan {
+    // Source activation tensor read by this product (the QUANTIZE input when a
+    // static FP8 Q/DQ pair precedes the FC, else op.Inputs()[0]).
+    Tensor input;
+    // Constant weight tensor (direct FLOAT8_E4M3FN or the FLOAT16 constant
+    // behind DEQUANTIZE).
+    Tensor weights;
+    Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
+    int64_t rows = 0;
+    int64_t cols = 0;
+  };
+
+  struct NarrowProductPlan {
+    Int8ProductPlan product;
+    DiffusionNarrowProducts mode = DiffusionNarrowProducts::kOff;
+  };
+
+  // Candidate NP: finds eligible narrow private-input constant-weight
+  // FULLY_CONNECTED ops (rows <= cols, single FC consumer of the effective
+  // input tensor, >= 2^16 weight elements, direct FP8 or FLOAT16 behind
+  // DEQUANTIZE) under diffusion + FP32 activations when
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS is "int8" or "fp8".
+  Expected<void> FindDiffusionNarrowProducts(const Subgraph& subgraph) {
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const char* env_value = std::getenv(kDiffusionNarrowProductsEnv);
+    const DiffusionActivations activations = CurrentDiffusionActivations();
+    const DiffusionNarrowProducts mode =
+        PlanDiffusionNarrowProducts(policy, activations, env_value);
+    if (mode == DiffusionNarrowProducts::kOff) {
+      return {};
+    }
+    narrow_products_mode_ = mode;
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& out : subgraph.Outputs()) {
+      subgraph_outputs.insert(out.Get());
+    }
+
+    struct StaticPair {
+      Tensor source;
+      LiteRtOp q_op = nullptr;
+      LiteRtOp dq_op = nullptr;
+      std::optional<Tensor> q_tensor;
+      std::optional<Tensor> dq_tensor;
+    };
+    auto match_static_pair = [&](const Op& fc, size_t fc_ord) -> StaticPair {
+      StaticPair result{fc.Inputs()[0], nullptr, nullptr, std::nullopt,
+                        std::nullopt};
+      const Tensor dq_out = fc.Inputs()[0];
+      const auto dq_op = dq_out.GetDefiningOp();
+      if (!dq_op.HasValue() || dq_op->Code() != kLiteRtOpCodeTflDequantize ||
+          dq_op->Inputs().size() != 1 || dq_op->Outputs().size() != 1 ||
+          dq_op->Outputs()[0].Get() != dq_out.Get()) {
+        return result;
+      }
+      const Tensor q_tensor = dq_op->Inputs()[0];
+      const auto q_op = q_tensor.GetDefiningOp();
+      if (!q_op.HasValue() || q_op->Code() != kLiteRtOpCodeTflQuantize ||
+          q_op->Inputs().size() != 1 || q_op->Outputs().size() != 1 ||
+          q_op->Outputs()[0].Get() != q_tensor.Get()) {
+        return result;
+      }
+      const auto q_ord = op_order_.find(q_op->Get());
+      const auto dq_ord = op_order_.find(dq_op->Get());
+      const Tensor x_tensor = q_op->Inputs()[0];
+      bool q_scale_ok = false;
+      if (q_tensor.QTypeId() == kLiteRtQuantizationPerTensor) {
+        const auto q = q_tensor.PerTensorQuantization();
+        q_scale_ok =
+            q.scale > 0.0f && std::isfinite(q.scale) && q.zero_point == 0;
+      }
+      if (q_ord != op_order_.end() && dq_ord != op_order_.end() &&
+          q_ord->second < dq_ord->second && dq_ord->second < fc_ord &&
+          unlowered_ops_.count(q_op->Get()) == 0 &&
+          unlowered_ops_.count(dq_op->Get()) == 0 &&
+          quant_regions_.count(q_op->Get()) == 0 &&
+          quant_regions_.count(dq_op->Get()) == 0 && !q_tensor.HasWeights() &&
+          q_tensor.ElementType() == litert::ElementType::Float8E4M3FN &&
+          q_scale_ok && !x_tensor.HasWeights() &&
+          x_tensor.ElementType() == litert::ElementType::Float32 &&
+          x_tensor.QTypeId() == kLiteRtQuantizationNone) {
+        result.source = x_tensor;
+        result.q_op = q_op->Get();
+        result.dq_op = dq_op->Get();
+        result.q_tensor = q_tensor;
+        result.dq_tensor = dq_out;
+      }
+      return result;
+    };
+
+    // Count ALL FULLY_CONNECTED ops reading each effective input tensor so
+    // shared inputs (even when a sibling FC is small or non-eligible) are
+    // never classified as narrow.
+    std::unordered_map<LiteRtTensor, size_t> fc_consumers_by_input;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
+          op_order_.count(op.Get()) == 0 ||
+          unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2) {
+        continue;
+      }
+      const StaticPair pair = match_static_pair(op, op_order_.at(op.Get()));
+      ++fc_consumers_by_input[pair.source.Get()];
+    }
+
+    struct PairTracker {
+      LiteRtOp q_op = nullptr;
+      Int8BypassPairFacts facts;
+    };
+    std::unordered_map<LiteRtOp, PairTracker> act_pairs;
+    struct WeightDqTracker {
+      Tensor out;
+      size_t taken_uses = 0;
+    };
+    std::unordered_map<LiteRtOp, WeightDqTracker> weight_dqs;
+
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
+          op_order_.count(op.Get()) == 0 ||
+          unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2 ||
+          op.Inputs().size() > 3 || op.Outputs().size() != 1) {
+        continue;
+      }
+      const size_t fc_ord = op_order_.at(op.Get());
+
+      Int8ProductWeightKind weight_kind = Int8ProductWeightKind::kNone;
+      std::optional<Tensor> weight_const;
+      int64_t rows = 0;
+      int64_t cols = 0;
+      LiteRtOp weight_dq_op = nullptr;
+      std::optional<Tensor> weight_dq_out;
+
+      LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                              IsDiffusionDirectFp8FullyConnected(op));
+      if (direct_fp8) {
+        const Tensor w = op.Inputs()[1];
+        LITERT_ASSIGN_OR_RETURN(auto w_type, w.RankedTensorType());
+        const auto w_dims = w_type.Layout().Dimensions();
+        if (w_dims.size() == 2) {
+          weight_kind = Int8ProductWeightKind::kDirectFp8;
+          weight_const = w;
+          rows = w_dims[0];
+          cols = w_dims[1];
+        }
+      } else {
+        const Tensor w_in = op.Inputs()[1];
+        const auto w_dq = w_in.GetDefiningOp();
+        if (w_dq.HasValue() && w_dq->Code() == kLiteRtOpCodeTflDequantize &&
+            op_order_.count(w_dq->Get()) != 0 &&
+            op_order_.at(w_dq->Get()) < fc_ord &&
+            unlowered_ops_.count(w_dq->Get()) == 0 &&
+            quant_regions_.count(w_dq->Get()) == 0) {
+          LITERT_ASSIGN_OR_RETURN(const bool fp16_dq,
+                                  IsDiffusionFloat16ConstantDequantize(*w_dq));
+          if (fp16_dq) {
+            const Tensor w_c = w_dq->Inputs()[0];
+            LITERT_ASSIGN_OR_RETURN(auto w_type, w_c.RankedTensorType());
+            const auto w_dims = w_type.Layout().Dimensions();
+            if (w_dims.size() == 2 && w_dims[0] > 0 && w_dims[1] > 0 &&
+                w_c.Weights().Bytes().size() ==
+                    static_cast<size_t>(w_dims[0]) *
+                        static_cast<size_t>(w_dims[1]) * sizeof(uint16_t)) {
+              weight_kind = Int8ProductWeightKind::kFloat16Dequant;
+              weight_const = w_c;
+              rows = w_dims[0];
+              cols = w_dims[1];
+              weight_dq_op = w_dq->Get();
+              weight_dq_out = w_in;
+            }
+          }
+        }
+      }
+      if (weight_kind == Int8ProductWeightKind::kNone) {
+        continue;
+      }
+      if (op.Inputs().size() == 3 &&
+          op.Inputs()[2].ElementType() != litert::ElementType::Float32) {
+        continue;
+      }
+
+      const StaticPair pair = match_static_pair(op, fc_ord);
+      NarrowProductFacts facts;
+      facts.input_runtime_float32 =
+          !pair.source.HasWeights() &&
+          pair.source.ElementType() == litert::ElementType::Float32;
+      facts.input_unquantized =
+          pair.source.QTypeId() == kLiteRtQuantizationNone;
+      facts.output_float32 =
+          op.Outputs()[0].ElementType() == litert::ElementType::Float32;
+      facts.output_unquantized =
+          op.Outputs()[0].QTypeId() == kLiteRtQuantizationNone;
+      facts.weight_kind = weight_kind;
+      facts.weight_rows = rows;
+      facts.weight_cols = cols;
+      facts.input_fc_consumers = fc_consumers_by_input[pair.source.Get()];
+      if (!AcceptsNarrowProduct(policy, activations, env_value, facts)) {
+        continue;
+      }
+      narrow_product_fcs_.emplace(
+          op.Get(),
+          NarrowProductPlan{Int8ProductPlan{pair.source, *weight_const,
+                                            weight_kind, rows, cols},
+                            mode});
+      if (pair.dq_op != nullptr) {
+        auto [it, inserted] = act_pairs.emplace(
+            pair.dq_op, PairTracker{pair.q_op, Int8BypassPairFacts{}});
+        if (inserted) {
+          it->second.facts.pair_valid = true;
+          it->second.facts.quant_uses = pair.q_tensor->Uses().size();
+          it->second.facts.dequant_uses = pair.dq_tensor->Uses().size();
+          it->second.facts.quant_is_subgraph_output =
+              subgraph_outputs.count(pair.q_tensor->Get()) != 0;
+          it->second.facts.dequant_is_subgraph_output =
+              subgraph_outputs.count(pair.dq_tensor->Get()) != 0;
+        }
+        ++it->second.facts.dequant_taken_fcs;
+      }
+      if (weight_dq_op != nullptr) {
+        auto [it, inserted] = weight_dqs.emplace(
+            weight_dq_op, WeightDqTracker{*weight_dq_out, 0});
+        ++it->second.taken_uses;
+      }
+    }
+
+    for (const auto& [dq_op, tracker] : act_pairs) {
+      if (BypassStaticFp8QdqPairForInt8(tracker.facts)) {
+        unlowered_ops_.insert(tracker.q_op);
+        unlowered_ops_.insert(dq_op);
+        ++narrow_bypassed_pairs_;
+      }
+    }
+    for (const auto& [w_dq_op, tracker] : weight_dqs) {
+      if (tracker.taken_uses == tracker.out.Uses().size() &&
+          subgraph_outputs.count(tracker.out.Get()) == 0) {
+        unlowered_ops_.insert(w_dq_op);
+      }
+    }
+    return {};
+  }
+
+  struct FusedFp8QdqFc {
+    Tensor input;
+    Tensor quantized;
+    // Whether the products of the chain read one TensorRT quantize
+    // (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED=1) rather than one
+    // each.
+    bool one_quantize = false;
+  };
+
+  // The uses of `dq_out`, the output of the DEQUANTIZE at `dq_order`, that
+  // are the input of a direct FLOAT8_E4M3FN constant FULLY_CONNECTED this
+  // build lowers after it (Fp8QdqActivationFacts::dequant_fc_uses).
+  Expected<size_t> CountDirectFp8ProductUses(const Tensor& dq_out,
+                                             size_t dq_order) {
+    size_t products = 0;
+    for (const auto& use : dq_out.Uses()) {
+      const Op& user = use.user;
+      if (use.user_arg_ind != 0 ||
+          user.Code() != kLiteRtOpCodeTflFullyConnected ||
+          unlowered_ops_.count(user.Get()) != 0 ||
+          narrow_product_fcs_.count(user.Get()) != 0) {
+        continue;
+      }
+      const auto order = op_order_.find(user.Get());
+      if (order == op_order_.end() || order->second <= dq_order) {
+        continue;
+      }
+      LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                              IsDiffusionDirectFp8FullyConnected(user));
+      if (direct_fp8) {
+        ++products;
+      }
+    }
+    return products;
+  }
+
+  // Candidate N14: finds single-consumer QUANTIZE(FLOAT32 -> FLOAT8_E4M3FN
+  // per-tensor symmetric) -> DEQUANTIZE(-> FLOAT32) chains feeding direct
+  // FLOAT8_E4M3FN constant FULLY_CONNECTED ops under diffusion + FP32/BF16
+  // activations when LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ is enabled (unset
+  // or non-zero; "narrow" restricts fusion to narrow private-input products
+  // with rows <= cols and a single FC consumer of the source tensor). Under
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED (when FP8_QDQ is not
+  // "narrow") the DEQUANTIZE of a chain may feed several such ops, and nothing
+  // else: each of them is fused.
+  Expected<void> FindDiffusionFp8QdqChains(const Subgraph& subgraph) {
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const char* env_value = std::getenv(kDiffusionFp8QdqEnv);
+    const DiffusionActivations activations = CurrentDiffusionActivations();
+    const DiffusionFp8QdqMode qdq_mode =
+        PlanDiffusionFp8Qdq(policy, activations, env_value);
+    if (qdq_mode == DiffusionFp8QdqMode::kOff) {
+      return {};
+    }
+    const char* shared_env_value = std::getenv(kDiffusionFp8QdqSharedEnv);
+    const bool one_quantize =
+        PlanDiffusionFp8QdqShared(policy, activations, env_value,
+                                  shared_env_value) ==
+        DiffusionFp8QdqShared::kOneQuantize;
+    std::unordered_map<LiteRtTensor, size_t> fc_consumers_by_input;
+    if (qdq_mode == DiffusionFp8QdqMode::kNarrowOnly) {
+      for (const auto& op : subgraph.Ops()) {
+        if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
+            op_order_.count(op.Get()) == 0 ||
+            unlowered_ops_.count(op.Get()) != 0 || op.Inputs().size() < 2) {
+          continue;
+        }
+        const size_t fc_ord = op_order_.at(op.Get());
+        Tensor source = op.Inputs()[0];
+        const auto dq_op = source.GetDefiningOp();
+        if (dq_op.HasValue() && dq_op->Code() == kLiteRtOpCodeTflDequantize &&
+            dq_op->Inputs().size() == 1 && dq_op->Outputs().size() == 1 &&
+            dq_op->Outputs()[0].Get() == source.Get()) {
+          const Tensor q_tensor = dq_op->Inputs()[0];
+          const auto q_op = q_tensor.GetDefiningOp();
+          if (q_op.HasValue() && q_op->Code() == kLiteRtOpCodeTflQuantize &&
+              q_op->Inputs().size() == 1 && q_op->Outputs().size() == 1 &&
+              q_op->Outputs()[0].Get() == q_tensor.Get()) {
+            const auto q_ord = op_order_.find(q_op->Get());
+            const auto dq_ord = op_order_.find(dq_op->Get());
+            const Tensor x_tensor = q_op->Inputs()[0];
+            bool q_scale_ok = false;
+            if (q_tensor.QTypeId() == kLiteRtQuantizationPerTensor) {
+              const auto q = q_tensor.PerTensorQuantization();
+              q_scale_ok =
+                  q.scale > 0.0f && std::isfinite(q.scale) && q.zero_point == 0;
+            }
+            if (q_ord != op_order_.end() && dq_ord != op_order_.end() &&
+                q_ord->second < dq_ord->second && dq_ord->second < fc_ord &&
+                unlowered_ops_.count(q_op->Get()) == 0 &&
+                unlowered_ops_.count(dq_op->Get()) == 0 &&
+                quant_regions_.count(q_op->Get()) == 0 &&
+                quant_regions_.count(dq_op->Get()) == 0 &&
+                !q_tensor.HasWeights() &&
+                q_tensor.ElementType() == litert::ElementType::Float8E4M3FN &&
+                q_scale_ok && !x_tensor.HasWeights() &&
+                x_tensor.ElementType() == litert::ElementType::Float32 &&
+                x_tensor.QTypeId() == kLiteRtQuantizationNone) {
+              source = x_tensor;
+            }
+          }
+        }
+        ++fc_consumers_by_input[source.Get()];
+      }
+    }
+    // The DEQUANTIZE of each chain accepted in this pass, with the number of
+    // its products found so far. The first product of a chain marks its
+    // QUANTIZE and DEQUANTIZE as not lowered; the later ones find them here.
+    std::unordered_map<LiteRtOp, size_t> chain_products;
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& out : subgraph.Outputs()) {
+      subgraph_outputs.insert(out.Get());
+    }
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflFullyConnected ||
+          op_order_.count(op.Get()) == 0 ||
+          unlowered_ops_.count(op.Get()) != 0 ||
+          narrow_product_fcs_.count(op.Get()) != 0 || op.Inputs().size() < 2) {
+        continue;
+      }
+      LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                              IsDiffusionDirectFp8FullyConnected(op));
+      if (!direct_fp8) {
+        continue;
+      }
+      const Tensor dq_out = op.Inputs()[0];
+      const auto dq_op = dq_out.GetDefiningOp();
+      if (!dq_op.HasValue() || dq_op->Code() != kLiteRtOpCodeTflDequantize ||
+          dq_op->Inputs().size() != 1 || dq_op->Outputs().size() != 1 ||
+          dq_op->Outputs()[0].Get() != dq_out.Get()) {
+        continue;
+      }
+      const Tensor q_tensor = dq_op->Inputs()[0];
+      const auto q_op = q_tensor.GetDefiningOp();
+      if (!q_op.HasValue() || q_op->Code() != kLiteRtOpCodeTflQuantize ||
+          q_op->Inputs().size() != 1 || q_op->Outputs().size() != 1 ||
+          q_op->Outputs()[0].Get() != q_tensor.Get()) {
+        continue;
+      }
+      const Tensor x_tensor = q_op->Inputs()[0];
+      if (const auto chain = chain_products.find(dq_op->Get());
+          chain != chain_products.end()) {
+        // The chain was accepted with every use of its DEQUANTIZE, this
+        // product among them.
+        ++chain->second;
+        fused_fp8_qdq_fcs_.emplace(
+            op.Get(), FusedFp8QdqFc{x_tensor, q_tensor, one_quantize});
+        continue;
+      }
+      const auto fc_ord = op_order_.find(op.Get());
+      const auto dq_ord = op_order_.find(dq_op->Get());
+      const auto q_ord = op_order_.find(q_op->Get());
+      if (dq_ord == op_order_.end() || q_ord == op_order_.end() ||
+          !(q_ord->second < dq_ord->second &&
+            dq_ord->second < fc_ord->second) ||
+          unlowered_ops_.count(dq_op->Get()) != 0 ||
+          unlowered_ops_.count(q_op->Get()) != 0 ||
+          quant_regions_.count(dq_op->Get()) != 0 ||
+          quant_regions_.count(q_op->Get()) != 0) {
+        continue;
+      }
+      Fp8QdqActivationFacts facts;
+      facts.input_runtime_float32 =
+          !x_tensor.HasWeights() &&
+          x_tensor.ElementType() == litert::ElementType::Float32;
+      facts.input_unquantized = x_tensor.QTypeId() == kLiteRtQuantizationNone;
+      facts.quant_is_fp8 =
+          q_tensor.ElementType() == litert::ElementType::Float8E4M3FN;
+      facts.quant_is_constant = q_tensor.HasWeights();
+      facts.quant_per_tensor =
+          q_tensor.QTypeId() == kLiteRtQuantizationPerTensor;
+      if (facts.quant_per_tensor) {
+        const auto q = q_tensor.PerTensorQuantization();
+        facts.scale = q.scale;
+        facts.zero_point = q.zero_point;
+      }
+      facts.dequant_output_float32 =
+          dq_out.ElementType() == litert::ElementType::Float32;
+      facts.dequant_output_unquantized =
+          dq_out.QTypeId() == kLiteRtQuantizationNone;
+      facts.quant_uses = q_tensor.Uses().size();
+      facts.dequant_uses = dq_out.Uses().size();
+      LITERT_ASSIGN_OR_RETURN(
+          facts.dequant_fc_uses,
+          CountDirectFp8ProductUses(dq_out, dq_ord->second));
+      facts.quant_is_subgraph_output =
+          subgraph_outputs.count(q_tensor.Get()) != 0;
+      facts.dequant_is_subgraph_output =
+          subgraph_outputs.count(dq_out.Get()) != 0;
+      if (qdq_mode == DiffusionFp8QdqMode::kNarrowOnly) {
+        LITERT_ASSIGN_OR_RETURN(auto w_type, op.Inputs()[1].RankedTensorType());
+        const auto w_dims = w_type.Layout().Dimensions();
+        facts.fc_is_narrow =
+            w_dims.size() == 2 &&
+            IsNarrowDiffusionProduct(w_dims[0], w_dims[1],
+                                     fc_consumers_by_input[x_tensor.Get()]);
+      }
+      if (!AcceptsFp8QdqActivation(policy, activations, env_value, facts,
+                                   shared_env_value)) {
+        continue;
+      }
+      unlowered_ops_.insert(q_op->Get());
+      unlowered_ops_.insert(dq_op->Get());
+      chain_products.emplace(dq_op->Get(), 1);
+      fused_fp8_qdq_fcs_.emplace(
+          op.Get(), FusedFp8QdqFc{x_tensor, q_tensor, one_quantize});
+    }
+    if (!chain_products.empty()) {
+      size_t fused_fcs = 0;
+      size_t shared_chains = 0;
+      for (const auto& [dequantize, products] : chain_products) {
+        static_cast<void>(dequantize);
+        fused_fcs += products;
+        if (products > 1) {
+          ++shared_chains;
+        }
+      }
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX diffusion FP8 Q/DQ: chains=%zu "
+                 "fused_fcs=%zu shared_chains=%zu",
+                 chain_products.size(), fused_fcs, shared_chains);
+    }
+    return {};
+  }
+
+  // A norm core the pre-scan matched (diffusion_lowering.h): what
+  // LowerDiffusionNormCore needs at its apply op (or trailing RESHAPE when
+  // spatial_mode != kCore).
+  struct DiffusionNormCoreMatch {
+    // `a` (for core mode) or `x` [N, C, H, W] (for spatial GroupNorm modes).
+    Tensor input;
+    // The axes of its statistics, as a TensorRT reduce mask.
+    uint32_t axes_mask = 0;
+    float epsilon = 0.0f;
+    // The bound on the magnitude of the result: the square root of the
+    // number of elements a statistic reduces.
+    float bound = 0.0f;
+    // 4-D GroupNorm lowering mode (kCore keeps the reshaped norm core).
+    DiffusionGroupNormMode spatial_mode = DiffusionGroupNormMode::kCore;
+    // For spatial_mode != kCore: groups G and channels per group C/G.
+    int64_t groups = 0;
+    int64_t channels_per_group = 0;
+  };
+
+  // Whether the one result of `op` is an unquantized FLOAT32 tensor of the
+  // model: only such a result may be an island value. A lowering is
+  // half-aware for an op only then, so that an op whose result the model
+  // states in another type (BFLOAT16, FLOAT16) reads and gives the types it
+  // reads and gives without FP16 islands.
+  static bool HasFloat32Result(const Op& op) {
+    return op.Outputs().size() == 1 &&
+           op.Outputs()[0].ElementType() == litert::ElementType::Float32 &&
+           op.Outputs()[0].QTypeId() == kLiteRtQuantizationNone;
+  }
+
+  // Whether the result of CONV_2D `op` is an island value under FP16 islands:
+  // the convolution computes in FP16 under the diffusion policy
+  // (UseDiffusionFp16Conv; LowerConv2d converts its weights: a constant
+  // FLOAT32 filter, and no bias or a constant FLOAT32 one), and its result is
+  // a FLOAT32 tensor of the model.
+  static bool Conv2dGivesAnIslandValue(const Op& op) {
+    if (op.Inputs().size() < 2 || op.Inputs().size() > 3 ||
+        !HasFloat32Result(op)) {
+      return false;
+    }
+    for (size_t i = 1; i < op.Inputs().size(); ++i) {
+      const Tensor weights = op.Inputs()[i];
+      if (!weights.HasWeights() ||
+          weights.ElementType() != litert::ElementType::Float32 ||
+          weights.QTypeId() != kLiteRtQuantizationNone) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Engages FP16 islands for the subgraph (fp16_islands_): the switch is on
+  // (UseDiffusionFp16Islands) and the subgraph has a CONV_2D that computes in
+  // FP16. A subgraph without one (a transformer chunk, a text encoder) is
+  // built by the calls it is built by without the switch.
+  Expected<void> FindDiffusionFp16Islands(const Subgraph& subgraph) {
+    if (!UseDiffusionFp16Islands(std::getenv(kPartitionPolicyEnv),
+                                 CurrentDiffusionActivations(),
+                                 std::getenv(kDiffusionFp16ConvEnv),
+                                 std::getenv(kDiffusionFp16IslandsEnv))) {
+      return {};
+    }
+    bool has_fp16_conv = false;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() == kLiteRtOpCodeTflConv2d &&
+          op_order_.count(op.Get()) != 0 &&
+          unlowered_ops_.count(op.Get()) == 0 && Conv2dGivesAnIslandValue(op)) {
+        has_fp16_conv = true;
+        break;
+      }
+    }
+    if (!has_fp16_conv) {
+      return {};
+    }
+    fp16_islands_ = true;
+    return FindDiffusionNormCores(subgraph);
+  }
+
+  // Engages NCHW twins for the subgraph (nchw_twins_): under diffusion + FP32
+  // activations, default (unset) engages for subgraphs with an FP16 CONV_2D
+  // and no axis-0 rank-4 float SLICE/CONCATENATION with batch > 1; "1" forces
+  // on for any CONV_2D subgraph, and "0" forces off.
+  void FindDiffusionNchwTwins(const Subgraph& subgraph) {
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const DiffusionActivations activations = CurrentDiffusionActivations();
+    if (!IsDiffusionPartitionPolicy(policy) ||
+        activations != DiffusionActivations::kFloat32) {
+      return;
+    }
+    const char* env_value = std::getenv(kDiffusionNchwTwinsEnv);
+    const DiffusionNchwTwinsChoice choice = ParseDiffusionNchwTwins(env_value);
+    if (!choice.recognized) {
+      LITERT_LOG(LITERT_WARNING,
+                 "Ignoring %s=%s: expected 0 or 1; using the default",
+                 kDiffusionNchwTwinsEnv, env_value);
+    }
+    if (choice.setting == DiffusionNchwTwinsSetting::kOff) {
+      return;
+    }
+    const bool fp16_conv_enabled = UseDiffusionFp16Conv(
+        policy, activations, std::getenv(kDiffusionFp16ConvEnv));
+    DiffusionNchwTwinsFacts facts;
+    for (const auto& op : subgraph.Ops()) {
+      if (op_order_.count(op.Get()) == 0 ||
+          unlowered_ops_.count(op.Get()) != 0) {
+        continue;
+      }
+      if (op.Code() == kLiteRtOpCodeTflConv2d) {
+        facts.has_conv2d = true;
+        if (fp16_conv_enabled && Conv2dGivesAnIslandValue(op)) {
+          facts.has_fp16_conv2d = true;
+        }
+      } else if (op.Code() == kLiteRtOpCodeTflSlice &&
+                 op.Inputs().size() == 3 && op.Outputs().size() == 1) {
+        const Tensor in = op.Inputs()[0];
+        const Tensor out = op.Outputs()[0];
+        auto in_type = in.RankedTensorType();
+        auto out_type = out.RankedTensorType();
+        if (in_type && out_type) {
+          const auto in_dims_span = in_type->Layout().Dimensions();
+          const auto out_dims_span = out_type->Layout().Dimensions();
+          std::vector<int64_t> in_dims(in_dims_span.begin(),
+                                       in_dims_span.end());
+          std::vector<int64_t> out_dims(out_dims_span.begin(),
+                                        out_dims_span.end());
+          int64_t begin_axis0 = 0;
+          if (auto begin = ReadInt32Constant(op.Inputs()[1]);
+              begin && !begin->empty()) {
+            begin_axis0 = (*begin)[0];
+          }
+          if (IsFrameReindexingSlice(IsFloatLike(in.ElementType()) &&
+                                         IsFloatLike(out.ElementType()),
+                                     in_dims, out_dims, begin_axis0)) {
+            facts.has_frame_reindexing = true;
+          }
+        }
+      } else if (op.Code() == kLiteRtOpCodeTflConcatenation &&
+                 !op.Inputs().empty() && op.Outputs().size() == 1) {
+        int32_t axis = 0;
+        if (op.ctx()->get_concatenation_axis_option(op.Get(), &axis) ==
+            kLiteRtStatusOk) {
+          const Tensor out = op.Outputs()[0];
+          auto out_type = out.RankedTensorType();
+          if (out_type) {
+            const auto out_dims_span = out_type->Layout().Dimensions();
+            std::vector<int64_t> out_dims(out_dims_span.begin(),
+                                          out_dims_span.end());
+            bool any_input_batch_gt_one = false;
+            for (const auto& in : op.Inputs()) {
+              if (auto in_type = in.RankedTensorType(); in_type) {
+                const auto in_dims = in_type->Layout().Dimensions();
+                if (in_dims.size() == 4 && in_dims[0] > 1) {
+                  any_input_batch_gt_one = true;
+                }
+              }
+            }
+            if (IsFrameReindexingConcat(IsFloatLike(out.ElementType()), axis,
+                                        out_dims, any_input_batch_gt_one)) {
+              facts.has_frame_reindexing = true;
+            }
+          }
+        }
+      }
+    }
+    nchw_twins_ = UseDiffusionNchwTwins(policy, activations, env_value, facts);
+  }
+
+  // The summary of NCHW twins for the subgraph: the tensors held as twins,
+  // and those of them that a lowering read in NHWC (one transpose each).
+  void LogDiffusionNchwTwins() {
+    if (!nchw_twins_) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion nchw twins: twins=%zu "
+               "nhwc_transposes=%zu",
+               nchw_twin_map_.size(), nchw_twin_transposes_);
+  }
+
+  void LogDiffusionFp8DynamicInputs() {
+    if (dynamic_fp8_fcs_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion FP8 dynamic inputs: "
+               "inputs=%zu quantizes=%zu fused_fcs=%zu",
+               dynamic_fp8_inputs_.size(), dynamic_fp8_quantizes_,
+               dynamic_fp8_fcs_);
+  }
+
+  void LogDiffusionNarrowProducts() {
+    if (narrow_product_fcs_lowered_ == 0) {
+      return;
+    }
+    const char* mode_name =
+        narrow_products_mode_ == DiffusionNarrowProducts::kInt8 ? "int8"
+                                                                : "fp8";
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion narrow products: "
+               "mode=%s fcs=%zu bypassed_pairs=%zu",
+               mode_name, narrow_product_fcs_lowered_, narrow_bypassed_pairs_);
+  }
+
+  void LogDiffusionFp16RuntimeFc() {
+    if (fp16_runtime_fcs_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion FP16 runtime FC: fcs=%zu",
+               fp16_runtime_fcs_);
+  }
+
+  void LogDiffusionHalfScores() {
+    if (half_scores_chains_lowered_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion half scores: chains=%zu",
+               half_scores_chains_lowered_);
+  }
+
+  void LogDiffusionFoldedInt4Weights() {
+    if (folded_int4_fcs_ == 0) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion folded INT4 weights: fcs=%zu",
+               folded_int4_fcs_);
+  }
+
+  // Matched attention score chain under
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES=1. Lowered as a unit at
+  // `anchor` (the softmax or trailing reshape) so P1, optional reshape/scale/
+  // mask-add, softmax, and optional trailing reshape stay in kHALF, and P2
+  // consumes the kHALF probabilities without a cast.
+  struct DiffusionHalfScoresChain {
+    LiteRtOp p1 = nullptr;
+    bool p1_is_fc = false;
+    LiteRtOp reshape1 = nullptr;
+    bool has_scale_mul = false;
+    float scale_value = 1.0f;
+    HalfScoresMaskKind mask_kind = HalfScoresMaskKind::kNone;
+    Tensor mask_tensor;
+    LiteRtOp reshape2 = nullptr;
+  };
+
+  static bool IsFloat16ConstantDequantizeProducer(const Tensor& tensor) {
+    const auto def = tensor.GetDefiningOp();
+    if (!def.HasValue() || def->Code() != kLiteRtOpCodeTflDequantize ||
+        def->Inputs().size() != 1) {
+      return false;
+    }
+    const Tensor src = def->Inputs()[0];
+    return src.HasWeights() &&
+           src.ElementType() == litert::ElementType::Float16 &&
+           src.QTypeId() == kLiteRtQuantizationNone;
+  }
+
+  Expected<void> FindDiffusionHalfScores(const Subgraph& subgraph) {
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const char* attn_env = std::getenv(kDiffusionFp16AttentionEnv);
+    const char* hs_env = std::getenv(kDiffusionHalfScoresEnv);
+    const char* runtime_fc_env = std::getenv(kDiffusionFp16RuntimeFcEnv);
+    if (!UseDiffusionHalfScores(policy, Fp16ActivationsEnabled(), attn_env,
+                                hs_env)) {
+      return {};
+    }
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& out : subgraph.Outputs()) {
+      subgraph_outputs.insert(out.Get());
+    }
+    const auto is_unquant_float32 = [](const Tensor& t) {
+      return t.ElementType() == litert::ElementType::Float32 &&
+             t.QTypeId() == kLiteRtQuantizationNone;
+    };
+    const auto is_runtime_f32 = [&](const Tensor& t) {
+      return !t.HasWeights() && !IsFloat16ConstantDequantizeProducer(t) &&
+             is_unquant_float32(t);
+    };
+    const auto op_free = [&](LiteRtOp raw) {
+      return op_order_.count(raw) != 0 && unlowered_ops_.count(raw) == 0 &&
+             diffusion_norm_cores_.count(raw) == 0 &&
+             half_scores_anchors_.count(raw) == 0 &&
+             half_scores_p2_ops_.count(raw) == 0;
+    };
+
+    for (const auto& op : subgraph.Ops()) {
+      if (!op_free(op.Get()) || op.Inputs().size() != 2 ||
+          op.Outputs().size() != 1) {
+        continue;
+      }
+      bool p1_is_fc = false;
+      bool p1_ok = false;
+      if (op.Code() == kLiteRtOpCodeTflBatchMatmul) {
+        if (const auto sel = op.Inputs()[0].GetDefiningOp();
+            sel && op_order_.count(sel->Get()) != 0 &&
+            IsOneHotTableLookupProduct(op)) {
+          continue;
+        }
+        Fp16AttentionBatchMatmulFacts f;
+        f.lhs_runtime_float32 = is_runtime_f32(op.Inputs()[0]);
+        f.rhs_runtime_float32 = is_runtime_f32(op.Inputs()[1]);
+        f.output_float32 = is_unquant_float32(op.Outputs()[0]);
+        p1_ok = UseDiffusionFp16AttentionBatchMatmul(
+            policy, Fp16ActivationsEnabled(), attn_env, f);
+      } else if (op.Code() == kLiteRtOpCodeTflFullyConnected) {
+        bool w_static = false;
+        std::vector<int64_t> w_dims;
+        DescribeStaticShape(op.Inputs()[1], &w_static, &w_dims);
+        Fp16RuntimeFcFacts f;
+        f.input_runtime_float32 = is_runtime_f32(op.Inputs()[0]);
+        f.weights_runtime_float32_rank2 =
+            is_runtime_f32(op.Inputs()[1]) && w_dims.size() == 2;
+        f.output_float32 = is_unquant_float32(op.Outputs()[0]);
+        f.no_bias = op.Inputs().size() == 2;
+        f.no_fused_activation = HasNoFusedActivation(op);
+        p1_is_fc = true;
+        p1_ok = UseDiffusionFp16RuntimeFc(policy, Fp16ActivationsEnabled(),
+                                          attn_env, runtime_fc_env, f);
+      }
+      if (!p1_ok) {
+        continue;
+      }
+
+      DiffusionHalfScoresFacts facts;
+      facts.p1_fp16_attention = true;
+      facts.static_float32_chain = is_unquant_float32(op.Outputs()[0]);
+      facts.single_consumer_chain = true;
+      DiffusionHalfScoresChain chain;
+      chain.p1 = op.Get();
+      chain.p1_is_fc = p1_is_fc;
+
+      std::vector<LiteRtOp> chain_ops = {op.Get()};
+      Tensor cursor = op.Outputs()[0];
+      auto peek_next = [&](Op* next_op, size_t* arg_ind) -> bool {
+        if (subgraph_outputs.count(cursor.Get()) != 0) {
+          return false;
+        }
+        const auto uses = cursor.Uses();
+        if (uses.size() != 1) {
+          return false;
+        }
+        const Op user = uses[0].user;
+        if (!op_free(user.Get()) || user.Outputs().size() != 1) {
+          return false;
+        }
+        *next_op = user;
+        *arg_ind = uses[0].user_arg_ind;
+        return true;
+      };
+
+      Op next(op.ctx(), nullptr);
+      size_t arg_ind = 0;
+
+      // Optional leading RESHAPE.
+      if (peek_next(&next, &arg_ind) &&
+          next.Code() == kLiteRtOpCodeTflReshape && arg_ind == 0) {
+        chain.reshape1 = next.Get();
+        chain_ops.push_back(next.Get());
+        cursor = next.Outputs()[0];
+        facts.static_float32_chain =
+            facts.static_float32_chain && is_unquant_float32(cursor);
+      }
+
+      // Optional scalar MUL by a one-element FLOAT32 constant.
+      if (peek_next(&next, &arg_ind) && next.Code() == kLiteRtOpCodeTflMul &&
+          next.Inputs().size() == 2 && HasNoFusedActivation(next)) {
+        const Tensor other = next.Inputs()[arg_ind == 0 ? 1 : 0];
+        if (const auto scalar = ReadFloat32Scalar(other); scalar.has_value()) {
+          facts.has_scale_mul = true;
+          facts.scale_fits_fp16 = Float32ConstantFitsFp16(&*scalar, 1);
+          chain.has_scale_mul = true;
+          chain.scale_value = *scalar;
+          chain_ops.push_back(next.Get());
+          cursor = next.Outputs()[0];
+          facts.static_float32_chain =
+              facts.static_float32_chain && is_unquant_float32(cursor);
+        }
+      }
+
+      // Optional ADD of a mask (constant or runtime independent of P1).
+      if (peek_next(&next, &arg_ind) && next.Code() == kLiteRtOpCodeTflAdd &&
+          next.Inputs().size() == 2 && HasNoFusedActivation(next)) {
+        const Tensor mask = next.Inputs()[arg_ind == 0 ? 1 : 0];
+        const bool self_add = mask.Get() == cursor.Get();
+        if (!self_add && is_unquant_float32(mask)) {
+          chain.mask_tensor = mask;
+          if (mask.HasWeights()) {
+            facts.mask_kind = HalfScoresMaskKind::kConstant;
+            chain.mask_kind = HalfScoresMaskKind::kConstant;
+            const auto vals = ReadFloat32Constant(mask);
+            if (!vals.HasValue()) {
+              facts.mask_valid = false;
+            } else {
+              std::vector<uint16_t> tmp(vals->size());
+              facts.mask_valid = ConvertMaskFloat32ToHalfBits(
+                  vals->data(), vals->size(), tmp.data());
+            }
+          } else {
+            facts.mask_kind = HalfScoresMaskKind::kRuntime;
+            chain.mask_kind = HalfScoresMaskKind::kRuntime;
+            facts.mask_valid = true;
+          }
+          chain_ops.push_back(next.Get());
+          cursor = next.Outputs()[0];
+          facts.static_float32_chain =
+              facts.static_float32_chain && is_unquant_float32(cursor);
+        }
+      }
+
+      // Required SOFTMAX (beta == 1.0f, last axis).
+      if (!peek_next(&next, &arg_ind) ||
+          next.Code() != kLiteRtOpCodeTflSoftmax || next.Inputs().size() != 1) {
+        continue;
+      }
+      float beta = 0.0f;
+      facts.softmax_beta_one = next.ctx()->get_softmax_beta_option(
+                                   next.Get(), &beta) == kLiteRtStatusOk &&
+                               beta == 1.0f;
+      chain_ops.push_back(next.Get());
+      cursor = next.Outputs()[0];
+      facts.static_float32_chain =
+          facts.static_float32_chain && is_unquant_float32(cursor);
+
+      // Optional trailing RESHAPE.
+      if (peek_next(&next, &arg_ind) &&
+          next.Code() == kLiteRtOpCodeTflReshape && arg_ind == 0) {
+        chain.reshape2 = next.Get();
+        chain_ops.push_back(next.Get());
+        cursor = next.Outputs()[0];
+        facts.static_float32_chain =
+            facts.static_float32_chain && is_unquant_float32(cursor);
+      }
+
+      // Required P2 = BATCH_MATMUL taking probabilities as operand 0.
+      if (!peek_next(&next, &arg_ind) ||
+          next.Code() != kLiteRtOpCodeTflBatchMatmul || arg_ind != 0 ||
+          next.Inputs().size() != 2 || next.Inputs()[1].Get() == cursor.Get()) {
+        continue;
+      }
+      if (const auto sel = next.Inputs()[0].GetDefiningOp();
+          sel && op_order_.count(sel->Get()) != 0 &&
+          IsOneHotTableLookupProduct(next)) {
+        continue;
+      }
+      {
+        Fp16AttentionBatchMatmulFacts f2;
+        f2.lhs_runtime_float32 = is_runtime_f32(next.Inputs()[0]);
+        f2.rhs_runtime_float32 = is_runtime_f32(next.Inputs()[1]);
+        f2.output_float32 = is_unquant_float32(next.Outputs()[0]);
+        facts.p2_fp16_attention = UseDiffusionFp16AttentionBatchMatmul(
+            policy, Fp16ActivationsEnabled(), attn_env, f2);
+      }
+      const LiteRtOp p2_op = next.Get();
+
+      // Verify strictly increasing op_order_ across P1 -> inner ops -> P2.
+      facts.ops_in_order = true;
+      size_t prev_order = op_order_[chain_ops[0]];
+      for (size_t i = 1; i < chain_ops.size(); ++i) {
+        const size_t cur_order = op_order_[chain_ops[i]];
+        if (cur_order <= prev_order) {
+          facts.ops_in_order = false;
+          break;
+        }
+        prev_order = cur_order;
+      }
+      if (op_order_[p2_op] <= prev_order) {
+        facts.ops_in_order = false;
+      }
+      if (!AcceptsDiffusionHalfScores(facts)) {
+        continue;
+      }
+
+      const LiteRtOp anchor = chain_ops.back();
+      for (size_t i = 0; i + 1 < chain_ops.size(); ++i) {
+        unlowered_ops_.insert(chain_ops[i]);
+      }
+      half_scores_anchors_.emplace(anchor, std::move(chain));
+      half_scores_p2_ops_.insert(p2_op);
+    }
+    return {};
+  }
+
+  Expected<void> LowerDiffusionHalfScores(
+      const Op& anchor_op, const DiffusionHalfScoresChain& chain) {
+    const Op p1(anchor_op.ctx(), chain.p1);
+    const auto fp16 = nvinfer1::DataType::kHALF;
+    const auto fp32 = nvinfer1::DataType::kFLOAT;
+    const int shift = DiffusionGemmShift(fp16);
+    const std::string tag =
+        std::to_string(anchor_op.Outputs()[0].TensorIndex());
+
+    nvinfer1::ITensor* scores = nullptr;
+    if (!chain.p1_is_fc) {
+      LITERT_ASSIGN_OR_RETURN(auto* lhs, GetTensor(p1.Inputs()[0]));
+      LITERT_ASSIGN_OR_RETURN(auto* rhs, GetTensor(p1.Inputs()[1]));
+      bool adj_x = false;
+      bool adj_y = false;
+      LITERT_RETURN_IF_ERROR(
+          p1.ctx()->get_batch_matmul_adj_x_option(p1.Get(), &adj_x));
+      LITERT_RETURN_IF_ERROR(
+          p1.ctx()->get_batch_matmul_adj_y_option(p1.Get(), &adj_y));
+      if (adj_y && transposed_caches_.find(p1.Inputs()[1].Get()) !=
+                       transposed_caches_.end()) {
+        adj_y = false;
+      }
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            rhs, AddFp32ScalarMultiply(rhs, std::ldexp(1.0f, -shift),
+                                       "diffusion_hs_preshift_" + tag));
+      }
+      LITERT_ASSIGN_OR_RETURN(lhs, AddCastTensor(lhs, fp16));
+      LITERT_ASSIGN_OR_RETURN(rhs, AddCastTensor(rhs, fp16));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(lhs, rhs));
+      auto* layer = network_->addMatrixMultiply(
+          *lhs,
+          adj_x ? nvinfer1::MatrixOperation::kTRANSPOSE
+                : nvinfer1::MatrixOperation::kNONE,
+          *rhs,
+          adj_y ? nvinfer1::MatrixOperation::kTRANSPOSE
+                : nvinfer1::MatrixOperation::kNONE);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores score batch matmul");
+      }
+      scores = layer->getOutput(0);
+    } else {
+      LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(p1.Inputs()[0]));
+      LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(p1.Inputs()[1]));
+      if (shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            weights, AddFp32ScalarMultiply(weights, std::ldexp(1.0f, -shift),
+                                           "diffusion_hs_preshift_" + tag));
+      }
+      LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, fp16));
+      LITERT_ASSIGN_OR_RETURN(weights, AddCastTensor(weights, fp16));
+      const auto input_dims = input->getDimensions();
+      const bool flatten_input = input_dims.nbDims != 2;
+      nvinfer1::ITensor* matmul_input = input;
+      if (flatten_input) {
+        int64_t m = 1;
+        for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+          m *= input_dims.d[i];
+        }
+        nvinfer1::Dims flat{};
+        flat.nbDims = 2;
+        flat.d[0] = m;
+        flat.d[1] = input_dims.d[input_dims.nbDims - 1];
+        LITERT_ASSIGN_OR_RETURN(matmul_input, ReshapeTensor(input, flat));
+      }
+      auto* layer = network_->addMatrixMultiply(
+          *matmul_input, nvinfer1::MatrixOperation::kNONE, *weights,
+          nvinfer1::MatrixOperation::kTRANSPOSE);
+      if (layer == nullptr || layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores runtime FC matmul");
+      }
+      scores = layer->getOutput(0);
+      if (flatten_input) {
+        LITERT_ASSIGN_OR_RETURN(auto p1_out_type,
+                                p1.Outputs()[0].RankedTensorType());
+        LITERT_ASSIGN_OR_RETURN(auto p1_out_dims, ConvertDims(p1_out_type));
+        LITERT_ASSIGN_OR_RETURN(scores, ReshapeTensor(scores, p1_out_dims));
+      }
+      ++fp16_runtime_fcs_;
+    }
+
+    auto make_scalar_dims = [](int rank) {
+      nvinfer1::Dims dims{};
+      dims.nbDims = rank;
+      for (int i = 0; i < rank; ++i) {
+        dims.d[i] = 1;
+      }
+      return dims;
+    };
+
+    if (shift > 0) {
+      const float scale_up = std::ldexp(1.0f, shift);
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_up,
+          AddFloatConstant(absl::MakeConstSpan(&scale_up, 1),
+                           make_scalar_dims(scores->getDimensions().nbDims),
+                           "diffusion_hs_postshift_" + tag, fp16));
+      auto* mul = network_->addElementWise(
+          *scores, *c_up, nvinfer1::ElementWiseOperation::kPROD);
+      if (mul == nullptr || mul->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores post-shift");
+      }
+      scores = mul->getOutput(0);
+    }
+
+    if (chain.reshape1 != nullptr) {
+      const Op r1(anchor_op.ctx(), chain.reshape1);
+      LITERT_ASSIGN_OR_RETURN(auto r1_type, r1.Outputs()[0].RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(auto r1_dims, ConvertDims(r1_type));
+      LITERT_ASSIGN_OR_RETURN(scores, ReshapeTensor(scores, r1_dims));
+    }
+
+    if (chain.has_scale_mul) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_scale,
+          AddFloatConstant(absl::MakeConstSpan(&chain.scale_value, 1),
+                           make_scalar_dims(scores->getDimensions().nbDims),
+                           "diffusion_hs_scale_" + tag, fp16));
+      auto* mul = network_->addElementWise(
+          *scores, *c_scale, nvinfer1::ElementWiseOperation::kPROD);
+      if (mul == nullptr || mul->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores scale multiply");
+      }
+      scores = mul->getOutput(0);
+    }
+
+    if (chain.mask_kind != HalfScoresMaskKind::kNone) {
+      nvinfer1::ITensor* mask_half = nullptr;
+      if (chain.mask_kind == HalfScoresMaskKind::kConstant) {
+        LITERT_ASSIGN_OR_RETURN(auto mask_type,
+                                chain.mask_tensor.RankedTensorType());
+        LITERT_ASSIGN_OR_RETURN(auto mask_dims, ConvertDims(mask_type));
+        LITERT_ASSIGN_OR_RETURN(auto vals,
+                                ReadFloat32Constant(chain.mask_tensor));
+        owned_weights_.emplace_back(vals.size() * sizeof(uint16_t));
+        auto& storage = owned_weights_.back();
+        auto* half_dst = reinterpret_cast<uint16_t*>(storage.data());
+        if (!ConvertMaskFloat32ToHalfBits(vals.data(), vals.size(), half_dst)) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Half-scores constant mask contains non-finite or "
+                       "out-of-range positive values");
+        }
+        nvinfer1::Weights weights{fp16, storage.data(),
+                                  static_cast<int64_t>(vals.size())};
+        auto* constant = network_->addConstant(mask_dims, weights);
+        if (constant == nullptr || constant->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add TensorRT half-scores constant mask");
+        }
+        constant->setName(KeepName(UniqueName("diffusion_hs_mask_" + tag)));
+        mask_half = constant->getOutput(0);
+      } else {
+        LITERT_ASSIGN_OR_RETURN(auto* mask_raw, GetTensor(chain.mask_tensor));
+        if (mask_raw->getType() == fp16) {
+          mask_half = mask_raw;
+        } else {
+          LITERT_ASSIGN_OR_RETURN(mask_raw, AddCastTensor(mask_raw, fp32));
+          const float floor_val = -kFp16Max;
+          LITERT_ASSIGN_OR_RETURN(
+              auto* c_floor,
+              AddFloatConstant(
+                  absl::MakeConstSpan(&floor_val, 1),
+                  make_scalar_dims(mask_raw->getDimensions().nbDims),
+                  "diffusion_hs_mask_floor_" + tag, fp32));
+          auto* clamped = network_->addElementWise(
+              *mask_raw, *c_floor, nvinfer1::ElementWiseOperation::kMAX);
+          if (clamped == nullptr || clamped->getOutput(0) == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to clamp TensorRT half-scores runtime mask");
+          }
+          LITERT_ASSIGN_OR_RETURN(mask_half,
+                                  AddCastTensor(clamped->getOutput(0), fp16));
+        }
+      }
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(scores, mask_half));
+      auto* added = network_->addElementWise(
+          *scores, *mask_half, nvinfer1::ElementWiseOperation::kSUM);
+      if (added == nullptr || added->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT half-scores mask add");
+      }
+      scores = added->getOutput(0);
+    }
+
+    auto* softmax = network_->addSoftMax(*scores);
+    if (softmax == nullptr || softmax->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT half-scores softmax");
+    }
+    const int rank = scores->getDimensions().nbDims;
+    if (rank <= 0 || rank >= 32) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported half-scores softmax tensor rank");
+    }
+    softmax->setAxes(uint32_t{1} << (rank - 1));
+    nvinfer1::ITensor* probs = softmax->getOutput(0);
+
+    if (chain.reshape2 != nullptr) {
+      const Op r2(anchor_op.ctx(), chain.reshape2);
+      LITERT_ASSIGN_OR_RETURN(auto r2_type, r2.Outputs()[0].RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(auto r2_dims, ConvertDims(r2_type));
+      LITERT_ASSIGN_OR_RETURN(probs, ReshapeTensor(probs, r2_dims));
+    }
+
+    ++half_scores_chains_lowered_;
+    return SetOutputTensor(anchor_op.Outputs()[0], probs);
+  }
+
+  // Under FP16 islands: finds the norm cores of the subgraph
+  // (AcceptsDiffusionNormCore), one behind each RSQRT of a group norm written
+  // op by op. The apply op of a core lowers the whole core
+  // (LowerDiffusionNormCore); its other ops are not lowered.
+  Expected<void> FindDiffusionNormCores(const Subgraph& subgraph) {
+    const char* group_norm_env = std::getenv(kDiffusionGroupNormEnv);
+    const DiffusionGroupNormChoice group_norm_choice =
+        ParseDiffusionGroupNorm(group_norm_env);
+    if (!group_norm_choice.recognized) {
+      LITERT_LOG(LITERT_WARNING,
+                 "Ignoring %s=%s: expected core, native, or native32; using "
+                 "the default (native)",
+                 kDiffusionGroupNormEnv, group_norm_env);
+    }
+    const DiffusionGroupNormMode group_norm_mode = PlanDiffusionGroupNorm(
+        std::getenv(kPartitionPolicyEnv), CurrentDiffusionActivations(),
+        std::getenv(kDiffusionFp16ConvEnv),
+        std::getenv(kDiffusionFp16IslandsEnv), group_norm_env);
+    std::unordered_set<LiteRtTensor> subgraph_outputs;
+    for (const auto& out : subgraph.Outputs()) {
+      subgraph_outputs.insert(out.Get());
+    }
+    size_t rsqrt_ops = 0;
+    size_t matched = 0;
+    size_t spatial = 0;
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeTflRsqrt ||
+          op_order_.count(op.Get()) == 0) {
+        continue;
+      }
+      ++rsqrt_ops;
+      std::vector<LiteRtOp> absorbed;
+      LiteRtOp apply = nullptr;
+      size_t core_input_uses = 0;
+      std::vector<int64_t> core_input_dims;
+      auto core =
+          MatchDiffusionNormCore(op, subgraph_outputs, &absorbed, &apply,
+                                 &core_input_uses, &core_input_dims);
+      if (!core.has_value()) {
+        LITERT_LOG(LITERT_INFO,
+                   "NVIDIA TensorRT-RTX diffusion norm cores: the RSQRT of "
+                   "tensor %u is not the reciprocal of a norm core",
+                   op.Outputs()[0].TensorIndex());
+        continue;
+      }
+      LiteRtOp anchor = apply;
+      if (group_norm_mode != DiffusionGroupNormMode::kCore) {
+        const Op apply_op(op.ctx(), apply);
+        const auto lead_def = core->input.GetDefiningOp();
+        const Tensor apply_out = apply_op.Outputs()[0];
+        const auto apply_out_uses = apply_out.Uses();
+        if (lead_def.HasValue() &&
+            lead_def->Code() == kLiteRtOpCodeTflReshape &&
+            !lead_def->Inputs().empty() && lead_def->Outputs().size() == 1 &&
+            apply_out_uses.size() == 1 &&
+            apply_out_uses[0].user.Code() == kLiteRtOpCodeTflReshape &&
+            apply_out_uses[0].user_arg_ind == 0 &&
+            apply_out_uses[0].user.Outputs().size() == 1) {
+          const Op trail_op = apply_out_uses[0].user;
+          const Tensor x = lead_def->Inputs()[0];
+          const Tensor y = trail_op.Outputs()[0];
+          const auto lead_order = op_order_.find(lead_def->Get());
+          const auto apply_order = op_order_.find(apply);
+          const auto trail_order = op_order_.find(trail_op.Get());
+          const auto static_float32 = [](const Tensor& tensor,
+                                         std::vector<int64_t>* dims) {
+            bool is_static = false;
+            DescribeStaticShape(tensor, &is_static, dims);
+            return is_static &&
+                   tensor.ElementType() == litert::ElementType::Float32 &&
+                   tensor.QTypeId() == kLiteRtQuantizationNone;
+          };
+          DiffusionSpatialGroupNormFacts spatial_facts;
+          spatial_facts.ops_in_order =
+              lead_order != op_order_.end() && apply_order != op_order_.end() &&
+              trail_order != op_order_.end() &&
+              lead_order->second < apply_order->second &&
+              apply_order->second < trail_order->second &&
+              unlowered_ops_.count(lead_def->Get()) == 0 &&
+              unlowered_ops_.count(trail_op.Get()) == 0 &&
+              diffusion_norm_cores_.count(lead_def->Get()) == 0 &&
+              diffusion_norm_cores_.count(trail_op.Get()) == 0;
+          spatial_facts.static_float32 =
+              static_float32(x, &spatial_facts.x_dims) &&
+              static_float32(y, &spatial_facts.out_dims);
+          spatial_facts.input_runtime = !x.HasWeights();
+          spatial_facts.a_dims = core_input_dims;
+          spatial_facts.core_axes_mask = core->axes_mask;
+          spatial_facts.lead_output_uses = core->input.Uses().size();
+          spatial_facts.core_input_uses = core_input_uses;
+          spatial_facts.lead_output_is_subgraph_output =
+              subgraph_outputs.count(core->input.Get()) != 0;
+          spatial_facts.apply_output_uses = apply_out_uses.size();
+          spatial_facts.apply_output_is_subgraph_output =
+              subgraph_outputs.count(apply_out.Get()) != 0;
+          if (const auto plan = AcceptsDiffusionSpatialGroupNorm(spatial_facts);
+              plan.has_value()) {
+            absorbed.push_back(lead_def->Get());
+            absorbed.push_back(apply);
+            anchor = trail_op.Get();
+            core->input = x;
+            core->spatial_mode = group_norm_mode;
+            core->groups = plan->groups;
+            core->channels_per_group = plan->channels_per_group;
+            ++spatial;
+          }
+        }
+      }
+      unlowered_ops_.insert(absorbed.begin(), absorbed.end());
+      diffusion_norm_cores_.emplace(anchor, *core);
+      ++matched;
+    }
+    LITERT_LOG(
+        LITERT_INFO,
+        "NVIDIA TensorRT-RTX diffusion norm cores: matched=%zu rsqrt=%zu "
+        "spatial=%zu",
+        matched, rsqrt_ops, spatial);
+    return {};
+  }
+
+  // The norm core whose reciprocal square root is `rsqrt`, or nullopt. Fills
+  // `absorbed` with the ops of the core other than its apply op, `apply` with
+  // that one, `core_input_uses` with how many uses of `a` belong to the core,
+  // and `core_input_dims` with the static shape of `a`.
+  std::optional<DiffusionNormCoreMatch> MatchDiffusionNormCore(
+      const Op& rsqrt, const std::unordered_set<LiteRtTensor>& subgraph_outputs,
+      std::vector<LiteRtOp>* absorbed, LiteRtOp* apply, size_t* core_input_uses,
+      std::vector<int64_t>* core_input_dims) {
+    if (rsqrt.Inputs().size() != 1 || rsqrt.Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    DiffusionNormCoreFacts facts;
+    const Tensor r = rsqrt.Outputs()[0];
+    // The apply op: the one reader of r, a MUL of r and d.
+    const auto r_uses = r.Uses();
+    facts.rsqrt_uses = r_uses.size();
+    if (r_uses.size() != 1) {
+      return std::nullopt;
+    }
+    const Op apply_op = r_uses[0].user;
+    if (apply_op.Code() != kLiteRtOpCodeTflMul ||
+        apply_op.Inputs().size() != 2 || apply_op.Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const Tensor d = apply_op.Inputs()[r_uses[0].user_arg_ind == 0 ? 1 : 0];
+    if (d.Get() == r.Get()) {
+      return std::nullopt;
+    }
+    facts.apply_is_product_of_difference_and_rsqrt = true;
+    // d = SUB(a, m), m = MEAN(a, axes).
+    const auto sub_op = d.GetDefiningOp();
+    if (!sub_op.HasValue() || sub_op->Code() != kLiteRtOpCodeTflSub ||
+        sub_op->Inputs().size() != 2 || sub_op->Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const Tensor a = sub_op->Inputs()[0];
+    const Tensor m = sub_op->Inputs()[1];
+    facts.difference_of_input_and_mean = true;
+    const auto mean_op = m.GetDefiningOp();
+    if (!mean_op.HasValue() || mean_op->Code() != kLiteRtOpCodeTflMean ||
+        mean_op->Inputs().size() != 2 || mean_op->Outputs().size() != 1 ||
+        mean_op->Inputs()[0].Get() != a.Get()) {
+      return std::nullopt;
+    }
+    const auto mean_axes = ReadInt32Constant(mean_op->Inputs()[1]);
+    if (!mean_axes ||
+        mean_op->ctx()->get_mean_keep_dims_option(
+            mean_op->Get(), &facts.mean_keep_dims) != kLiteRtStatusOk) {
+      return std::nullopt;
+    }
+    facts.mean_of_input = true;
+    // The tail, from the operand of the RSQRT back to v: one ADD of epsilon
+    // and RESHAPE ops, in either order.
+    std::vector<Tensor> chain = {m, d, r};
+    std::vector<Tensor> tail;
+    std::vector<Op> tail_ops;
+    Tensor cursor = rsqrt.Inputs()[0];
+    bool rsqrt_input_static = false;
+    DescribeStaticShape(cursor, &rsqrt_input_static, &facts.rsqrt_input_dims);
+    for (int step = 0; step < 4; ++step) {
+      const auto def = cursor.GetDefiningOp();
+      if (!def.HasValue() || def->Outputs().size() != 1) {
+        return std::nullopt;
+      }
+      if (def->Code() == kLiteRtOpCodeTflReshape && !def->Inputs().empty()) {
+        ++facts.tail_reshapes;
+        tail.push_back(cursor);
+        tail_ops.push_back(*def);
+        cursor = def->Inputs()[0];
+        continue;
+      }
+      if (def->Code() == kLiteRtOpCodeTflAdd && !facts.epsilon_added &&
+          def->Inputs().size() == 2) {
+        std::optional<float> epsilon = ReadFloat32Scalar(def->Inputs()[1]);
+        int value_index = 0;
+        if (!epsilon.has_value()) {
+          epsilon = ReadFloat32Scalar(def->Inputs()[0]);
+          value_index = 1;
+        }
+        if (!epsilon.has_value() || def->Inputs()[value_index].HasWeights()) {
+          return std::nullopt;
+        }
+        facts.epsilon_added = true;
+        facts.epsilon = *epsilon;
+        tail.push_back(cursor);
+        tail_ops.push_back(*def);
+        cursor = def->Inputs()[value_index];
+        continue;
+      }
+      break;
+    }
+    // v = MEAN(sq, axes).
+    const Tensor v = cursor;
+    const auto variance_op = v.GetDefiningOp();
+    if (!variance_op.HasValue() ||
+        variance_op->Code() != kLiteRtOpCodeTflMean ||
+        variance_op->Inputs().size() != 2 ||
+        variance_op->Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const auto variance_axes = ReadInt32Constant(variance_op->Inputs()[1]);
+    if (!variance_axes) {
+      return std::nullopt;
+    }
+    facts.variance_is_mean_of_square = true;
+    // sq = MUL(d, d), or SQUARED_DIFFERENCE of a and m.
+    const Tensor sq = variance_op->Inputs()[0];
+    const auto square_op = sq.GetDefiningOp();
+    if (!square_op.HasValue() || square_op->Inputs().size() != 2 ||
+        square_op->Outputs().size() != 1) {
+      return std::nullopt;
+    }
+    const LiteRtTensor square_lhs = square_op->Inputs()[0].Get();
+    const LiteRtTensor square_rhs = square_op->Inputs()[1].Get();
+    if (square_op->Code() == kLiteRtOpCodeTflMul && square_lhs == d.Get() &&
+        square_rhs == d.Get()) {
+      facts.square = NormCoreSquare::kProductOfDifference;
+    } else if (square_op->Code() == kLiteRtOpCodeTflSquaredDifference &&
+               ((square_lhs == a.Get() && square_rhs == m.Get()) ||
+                (square_lhs == m.Get() && square_rhs == a.Get()))) {
+      facts.square = NormCoreSquare::kSquaredDifference;
+    } else {
+      return std::nullopt;
+    }
+    chain.push_back(sq);
+    chain.push_back(v);
+    chain.insert(chain.end(), tail.begin(), tail.end());
+
+    // The ops, in the order they are lowered in.
+    std::vector<Op> ops = {*mean_op, *sub_op, *square_op, *variance_op};
+    ops.insert(ops.end(), tail_ops.rbegin(), tail_ops.rend());
+    ops.push_back(rsqrt);
+    const auto apply_order = op_order_.find(apply_op.Get());
+    facts.ops_in_order = apply_order != op_order_.end() &&
+                         unlowered_ops_.count(apply_op.Get()) == 0 &&
+                         diffusion_norm_cores_.count(apply_op.Get()) == 0;
+    for (const Op& member : ops) {
+      const auto order = op_order_.find(member.Get());
+      facts.ops_in_order = facts.ops_in_order && order != op_order_.end() &&
+                           order->second < apply_order->second &&
+                           unlowered_ops_.count(member.Get()) == 0;
+    }
+
+    // The tensors: FLOAT32 of static shape, the intermediate ones read as
+    // drawn and not outputs of the subgraph.
+    const auto static_float32 = [](const Tensor& tensor,
+                                   std::vector<int64_t>* dims) {
+      bool is_static = false;
+      DescribeStaticShape(tensor, &is_static, dims);
+      return is_static &&
+             tensor.ElementType() == litert::ElementType::Float32 &&
+             tensor.QTypeId() == kLiteRtQuantizationNone;
+    };
+    std::vector<int64_t> unused_dims;
+    facts.static_float32 = static_float32(a, &facts.input_dims) &&
+                           static_float32(m, &facts.mean_dims) &&
+                           static_float32(apply_op.Outputs()[0], &unused_dims);
+    for (const Tensor& tensor : chain) {
+      facts.static_float32 =
+          facts.static_float32 && static_float32(tensor, &unused_dims);
+      facts.intermediate_is_output = facts.intermediate_is_output ||
+                                     subgraph_outputs.count(tensor.Get()) != 0;
+    }
+    facts.static_float32 = facts.static_float32 && rsqrt_input_static;
+    facts.input_runtime = !a.HasWeights();
+    const int rank = static_cast<int>(facts.input_dims.size());
+    for (const int32_t axis : *mean_axes) {
+      facts.mean_axes.push_back(axis < 0 ? axis + rank : axis);
+    }
+    for (const int32_t axis : *variance_axes) {
+      facts.variance_axes.push_back(axis < 0 ? axis + rank : axis);
+    }
+    // An op of the core that states a fused activation is not part of one:
+    // the core lowers as a unit that applies none.
+    facts.no_fused_activation = HasNoFusedActivation(apply_op);
+    for (const Op& member : ops) {
+      facts.no_fused_activation =
+          facts.no_fused_activation && HasNoFusedActivation(member);
+    }
+    facts.mean_uses = m.Uses().size();
+    facts.difference_uses = d.Uses().size();
+    facts.square_uses = sq.Uses().size();
+    facts.variance_uses = v.Uses().size();
+    for (const Tensor& tensor : tail) {
+      facts.tail_uses = std::max(facts.tail_uses, tensor.Uses().size());
+    }
+    if (!AcceptsDiffusionNormCore(facts)) {
+      return std::nullopt;
+    }
+
+    DiffusionNormCoreMatch match{a};
+    double reduced = 1.0;
+    for (const int32_t axis : facts.mean_axes) {
+      match.axes_mask |= 1U << axis;
+      reduced *= static_cast<double>(facts.input_dims[axis]);
+    }
+    match.epsilon = facts.epsilon;
+    match.bound = static_cast<float>(std::sqrt(reduced));
+    for (const Op& member : ops) {
+      absorbed->push_back(member.Get());
+    }
+    *apply = apply_op.Get();
+    *core_input_uses =
+        facts.square == NormCoreSquare::kProductOfDifference ? 2u : 3u;
+    *core_input_dims = facts.input_dims;
+    return match;
+  }
+
+  // The output of `layer`, or an error that names the part of a norm core it
+  // was to be.
+  static Expected<nvinfer1::ITensor*> NormCoreOutput(nvinfer1::ILayer* layer,
+                                                     const char* part) {
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   std::string("Failed to add the ") + part +
+                       " of a diffusion norm core");
+    }
+    return layer->getOutput(0);
+  }
+
+  // A norm core at its apply op `op` (FindDiffusionNormCores): the statistics
+  // in FP32, the result an island value.
+  //   m = Avg(Cast(a)),  v = Avg((Cast(a) - m)^2),  r = 1 / Sqrt(v + eps)
+  //   o = Cast(Cast(a) * r + (-(m * r)), FP16)
+  // Each of the three reads of `a` has its own cast to FP32, and the result is
+  // a * r + b rather than (a - m) * r, so that every FP32 tensor of the size
+  // of `a` has one reader and the apply reads `a` and two small tensors. The
+  // squares are formed in FP32. |(a - m) * r| is at most the square root of
+  // the count a statistic reduces, which FP16 holds
+  // (kMaxNormCoreReducedElements).
+  Expected<void> LowerDiffusionSpatialGroupNorm(
+      const Op& op, const DiffusionNormCoreMatch& core) {
+    const HalfAware half_aware(this);
+    LITERT_ASSIGN_OR_RETURN(auto* x, GetTensor(core.input));
+    const auto x_dims = x->getDimensions();
+    if (x_dims.nbDims != 4) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Spatial diffusion group norm expects a rank-4 input");
+    }
+    const int64_t c = x_dims.d[1];
+    const int64_t groups = core.groups;
+    const int64_t c_per_g = core.channels_per_group;
+    if (groups <= 0 || c_per_g <= 0 || groups * c_per_g != c) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Spatial diffusion group norm channel/group mismatch");
+    }
+    const std::string tag = std::to_string(op.Outputs()[0].TensorIndex());
+    nvinfer1::ITensor* norm_input = x;
+    if (core.spatial_mode == DiffusionGroupNormMode::kNative32) {
+      LITERT_ASSIGN_OR_RETURN(norm_input,
+                              AddCastTensor(x, nvinfer1::DataType::kFLOAT));
+    }
+    const nvinfer1::DataType param_type = norm_input->getType();
+    nvinfer1::Dims group_dims{};
+    group_dims.nbDims = 4;
+    group_dims.d[0] = 1;
+    group_dims.d[1] = groups;
+    group_dims.d[2] = 1;
+    group_dims.d[3] = 1;
+    std::vector<float> ones_data(static_cast<size_t>(groups), 1.0f);
+    std::vector<float> zeros_data(static_cast<size_t>(groups), 0.0f);
+    LITERT_ASSIGN_OR_RETURN(
+        auto* ones, AddFloatConstant(ones_data, group_dims,
+                                     "spatial_gn_ones_" + tag, param_type));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zeros, AddFloatConstant(zeros_data, group_dims,
+                                      "spatial_gn_zeros_" + tag, param_type));
+    // For nbGroups > 1, TensorRT requires axesMask to have only the spatial
+    // bits after axis 1 ({2, 3}); for nbGroups == 1, include axis 1 so all
+    // channels and spatial dims normalize as a single group.
+    const uint32_t axes =
+        groups == 1
+            ? ((uint32_t{1} << 1) | (uint32_t{1} << 2) | (uint32_t{1} << 3))
+            : ((uint32_t{1} << 2) | (uint32_t{1} << 3));
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    auto* norm = network_->addNormalization(*norm_input, *ones, *zeros, axes);
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (norm == nullptr || norm->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT spatial group normalization");
+    }
+    norm->setNbGroups(groups);
+    norm->setEpsilon(core.epsilon);
+    LITERT_ASSIGN_OR_RETURN(
+        auto* out,
+        AddCastTensor(norm->getOutput(0), nvinfer1::DataType::kHALF));
+    island_bounds_[out] = core.bound;
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  Expected<void> LowerDiffusionNormCore(const Op& op,
+                                        const DiffusionNormCoreMatch& core) {
+    if (core.spatial_mode != DiffusionGroupNormMode::kCore) {
+      return LowerDiffusionSpatialGroupNorm(op, core);
+    }
+    const HalfAware half_aware(this);
+    LITERT_ASSIGN_OR_RETURN(auto* a, GetTensor(core.input));
+    const auto fp32 = nvinfer1::DataType::kFLOAT;
+    using Elementwise = nvinfer1::ElementWiseOperation;
+    LITERT_ASSIGN_OR_RETURN(auto* a_mean, AddCastTensor(a, fp32));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* mean, NormCoreOutput(network_->addReduce(
+                                       *a_mean, nvinfer1::ReduceOperation::kAVG,
+                                       core.axes_mask,
+                                       /*keepDimensions=*/true),
+                                   "mean"));
+    LITERT_ASSIGN_OR_RETURN(auto* a_difference, AddCastTensor(a, fp32));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* difference,
+        NormCoreOutput(
+            network_->addElementWise(*a_difference, *mean, Elementwise::kSUB),
+            "difference"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* square,
+        NormCoreOutput(network_->addElementWise(*difference, *difference,
+                                                Elementwise::kPROD),
+                       "square"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* variance,
+        NormCoreOutput(
+            network_->addReduce(*square, nvinfer1::ReduceOperation::kAVG,
+                                core.axes_mask,
+                                /*keepDimensions=*/true),
+            "variance"));
+    nvinfer1::Dims ones{};
+    ones.nbDims = a->getDimensions().nbDims;
+    for (int i = 0; i < ones.nbDims; ++i) {
+      ones.d[i] = 1;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* epsilon,
+        AddFloatConstant(absl::MakeConstSpan(&core.epsilon, 1), ones,
+                         "norm_core_epsilon_" +
+                             std::to_string(op.Outputs()[0].TensorIndex())));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* variance_epsilon,
+        NormCoreOutput(
+            network_->addElementWise(*variance, *epsilon, Elementwise::kSUM),
+            "epsilon sum"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* root,
+        NormCoreOutput(network_->addUnary(*variance_epsilon,
+                                          nvinfer1::UnaryOperation::kSQRT),
+                       "square root"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* rsqrt,
+        NormCoreOutput(
+            network_->addUnary(*root, nvinfer1::UnaryOperation::kRECIP),
+            "reciprocal"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scaled_mean,
+        NormCoreOutput(
+            network_->addElementWise(*mean, *rsqrt, Elementwise::kPROD),
+            "scaled mean"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* offset,
+        NormCoreOutput(
+            network_->addUnary(*scaled_mean, nvinfer1::UnaryOperation::kNEG),
+            "offset"));
+    LITERT_ASSIGN_OR_RETURN(auto* a_apply, AddCastTensor(a, fp32));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* scaled, NormCoreOutput(network_->addElementWise(
+                                         *a_apply, *rsqrt, Elementwise::kPROD),
+                                     "scaled input"));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* result, NormCoreOutput(network_->addElementWise(
+                                         *scaled, *offset, Elementwise::kSUM),
+                                     "result"));
+    LITERT_ASSIGN_OR_RETURN(auto* out,
+                            AddCastTensor(result, nvinfer1::DataType::kHALF));
+    island_bounds_[out] = core.bound;
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // The summary of FP16 islands for the subgraph: the elementwise ops with an
+  // island value that computed in FP16 and in FP32, and the FP32 views that
+  // lowerings outside the island read.
+  void LogDiffusionFp16Islands() {
+    if (!fp16_islands_) {
+      return;
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX diffusion fp16 islands: norm_cores=%zu "
+               "elementwise_fp16=%zu elementwise_fp32=%zu fp32_views=%zu",
+               diffusion_norm_cores_.size(), island_elementwise_fp16_,
+               island_elementwise_fp32_, island_fp32_views_.size());
+  }
+
+  // Candidate N14: lowers a fused QUANTIZE(FP8) -> DEQUANTIZE -> FC(FP8 const)
+  // chain in TensorRT's Q/DQ fusion topology so nothing sits between the two
+  // dequantize layers and the matrix multiply:
+  //   [Reshape(M, K)] -> IQuantize(kFLOAT, scale s, kFP8) ->
+  //   IDequantize(scale s, kFLOAT) -> MatrixMultiply <-
+  //   IDequantize(weights_fp8, w_scale, kFLOAT) -> [Unflatten] ->
+  //   [Cast(result_type)] -> [Bias] -> [Activation].
+  // Keeping activations in kFLOAT into IQuantize(..., kFP8) lets values above
+  // FP16 max (65504) saturate cleanly to +/-448 instead of becoming Inf -> NaN.
+  // Keeping both IDequantize outputs in kFLOAT avoids FP16 overflow on raw
+  // unscaled FP8 dot products when Myelin folds per-channel scales into the
+  // post-GEMM epilogue, and drops FP16 pre/post-shift overhead.
+  Expected<void> LowerFusedFp8QdqFullyConnected(
+      const Op& op, const FusedFp8QdqFc& fused,
+      nvinfer1::ITensor* weights_dequantized, nvinfer1::DataType product_type,
+      int64_t expected_columns) {
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(fused.input));
+    const auto input_dims = input->getDimensions();
+    if (input_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for the input of an FP8 Q/DQ fully "
+                   "connected op: a layer before it was rejected");
+    }
+    if (input_dims.d[input_dims.nbDims - 1] != expected_columns) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "FP8 Q/DQ fully connected input width does not match "
+                   "weights");
+    }
+    // Flatten BEFORE Q -> DQ so nothing sits between IDequantize and
+    // MatrixMultiply.
+    const bool flatten_input = input_dims.nbDims != 2;
+    // Under FP8_QDQ_SHARED=1 the products of one chain read one quantize: the
+    // first of them adds the flatten, the cast and the IQuantize, the others
+    // find its output here. Each still adds its own IDequantize below.
+    nvinfer1::ITensor* act_q = nullptr;
+    if (fused.one_quantize) {
+      if (const auto shared =
+              shared_fp8_qdq_quantizes_.find(fused.quantized.Get());
+          shared != shared_fp8_qdq_quantizes_.end()) {
+        act_q = shared->second;
+      }
+    }
+    if (act_q == nullptr) {
+      nvinfer1::ITensor* act = input;
+      if (flatten_input) {
+        nvinfer1::Dims flat{};
+        flat.nbDims = 2;
+        flat.d[0] = 1;
+        for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+          flat.d[0] *= input_dims.d[i];
+        }
+        flat.d[1] = expected_columns;
+        LITERT_ASSIGN_OR_RETURN(act, ReshapeTensor(act, flat));
+      }
+      LITERT_ASSIGN_OR_RETURN(act,
+                              AddCastTensor(act, nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          act_q,
+          AddQuantizeTensor(act, fused.quantized, nvinfer1::DataType::kFP8));
+      if (fused.one_quantize) {
+        shared_fp8_qdq_quantizes_.emplace(fused.quantized.Get(), act_q);
+      }
+    }
+    int shift = DiffusionGemmShift(product_type);
+    if (shift > 0 && product_type == nvinfer1::DataType::kHALF) {
+      const float scaled =
+          fused.quantized.PerTensorQuantization().scale *
+          std::ldexp(1.0f, -shift);
+      if (HalfBitsToFloat(FloatToHalfBits(scaled)) == 0.0f) {
+        shift = 0;
+      }
+    }
+    const float dq_multiplier =
+        shift > 0 ? std::ldexp(1.0f, -shift) : 1.0f;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* act_dq,
+        AddDequantizeTensor(fused.quantized, act_q, product_type,
+                            dq_multiplier));
+    auto* product = network_->addMatrixMultiply(
+        *act_dq, nvinfer1::MatrixOperation::kNONE, *weights_dequantized,
+        nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (product == nullptr || product->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT FP8 Q/DQ fully connected product");
+    }
+    nvinfer1::ITensor* out = product->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    if (flatten_input) {
+      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
+    }
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    if (shift > 0) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          out, AddFp32ScalarMultiply(
+                   out, std::ldexp(1.0f, shift),
+                   "diffusion_fp8_qdq_postshift_" +
+                       std::to_string(op.Outputs()[0].TensorIndex())));
+    }
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
+    if (op.Inputs().size() == 3) {
+      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, result_type));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
+      auto* sum = network_->addElementWise(
+          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT FP8 Q/DQ fully connected bias");
+      }
+      out = sum->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  struct DynamicFp8ScaledInput {
+    // Flattened [M, K] FP32 normalized activation (x / s).
+    nvinfer1::ITensor* scaled = nullptr;
+    // [M, 1] FP32 per-row scale s = max(max|x_row| / 448, 1e-12).
+    nvinfer1::ITensor* row_scale = nullptr;
+    // Under FP8_DYNAMIC_INPUTS=1: the shared [M, K] kFP8 IQuantize output;
+    // null under =2 so each product adds its own quantize.
+    nvinfer1::ITensor* quantized = nullptr;
+  };
+
+  // Whether `op`'s activation input comes from a static FLOAT8_E4M3FN
+  // DEQUANTIZE (fused or unfused): dynamic per-row FP8 inputs apply only to
+  // direct FP8 products without a static Q/DQ chain.
+  static bool HasStaticFp8QdqInput(const Op& op) {
+    if (op.Inputs().empty()) {
+      return false;
+    }
+    const auto def = op.Inputs()[0].GetDefiningOp();
+    return def.HasValue() && def->Code() == kLiteRtOpCodeTflDequantize &&
+           def->Inputs().size() == 1 &&
+           def->Inputs()[0].ElementType() == litert::ElementType::Float8E4M3FN;
+  }
+
+  // Lowers a direct FLOAT8_E4M3FN constant FULLY_CONNECTED under
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS (1 or 2):
+  //   [Reshape(M, K)] -> Cast(kFLOAT) -> s = Max(ReduceMax(Abs(x))/448, 1e-12)
+  //   -> IQuantize(x / s, scale 1.0, kFP8) -> IDequantize(scale 1.0, kFLOAT)
+  //   -> MatrixMultiply <- IDequantize(weights_fp8, w_scale, kFLOAT)^T
+  //   -> Mul(s) -> [Unflatten] -> [Cast(result_type)] -> [Bias] -> [Act].
+  // Nothing sits between either IDequantize and the MatrixMultiply.
+  Expected<void> LowerDynamicFp8FullyConnected(
+      const Op& op, nvinfer1::ITensor* weights_dequantized,
+      int64_t expected_columns, DiffusionFp8DynamicInputs mode,
+      std::optional<Tensor> input_override = std::nullopt,
+      bool count_as_narrow = false) {
+    const Tensor act_tensor =
+        input_override.has_value() ? *input_override : op.Inputs()[0];
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(act_tensor));
+    const auto input_dims = input->getDimensions();
+    if (input_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for the input of a dynamic FP8 "
+                   "fully connected op: a layer before it was rejected");
+    }
+    if (input_dims.d[input_dims.nbDims - 1] != expected_columns) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Dynamic FP8 fully connected input width does not match "
+                   "weights");
+    }
+    const bool flatten_input = input_dims.nbDims != 2;
+    auto it = dynamic_fp8_inputs_.find(act_tensor.Get());
+    if (it == dynamic_fp8_inputs_.end()) {
+      nvinfer1::ITensor* act = input;
+      if (flatten_input) {
+        nvinfer1::Dims flat{};
+        flat.nbDims = 2;
+        flat.d[0] = 1;
+        for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+          if (input_dims.d[i] <= 0) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Dynamic FP8 fully connected requires static input "
+                         "dimensions");
+          }
+          flat.d[0] *= input_dims.d[i];
+        }
+        flat.d[1] = expected_columns;
+        LITERT_ASSIGN_OR_RETURN(act, ReshapeTensor(act, flat));
+      }
+      LITERT_ASSIGN_OR_RETURN(act,
+                              AddCastTensor(act, nvinfer1::DataType::kFLOAT));
+      auto* abs_layer =
+          network_->addUnary(*act, nvinfer1::UnaryOperation::kABS);
+      if (abs_layer == nullptr || abs_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 abs layer");
+      }
+      auto* max_layer = network_->addReduce(
+          *abs_layer->getOutput(0), nvinfer1::ReduceOperation::kMAX,
+          /*reduceAxes=*/uint32_t{1} << 1, /*keepDimensions=*/true);
+      if (max_layer == nullptr || max_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 row-max reduction");
+      }
+      nvinfer1::Dims scalar_2d{};
+      scalar_2d.nbDims = 2;
+      scalar_2d.d[0] = 1;
+      scalar_2d.d[1] = 1;
+      const std::string prefix =
+          "diffusion_fp8_dyn_" + std::to_string(act_tensor.TensorIndex()) + "_";
+      const float fp8_max = kFp8E4M3FnMax;
+      const float min_scale = kFp8DynamicMinScale;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_448,
+          AddFloatConstant(absl::MakeConstSpan(&fp8_max, 1), scalar_2d,
+                           prefix + "448", nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_min,
+          AddFloatConstant(absl::MakeConstSpan(&min_scale, 1), scalar_2d,
+                           prefix + "min_scale", nvinfer1::DataType::kFLOAT));
+      auto* raw_scale =
+          network_->addElementWise(*max_layer->getOutput(0), *c_448,
+                                   nvinfer1::ElementWiseOperation::kDIV);
+      if (raw_scale == nullptr || raw_scale->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 scale division");
+      }
+      auto* row_scale =
+          network_->addElementWise(*raw_scale->getOutput(0), *c_min,
+                                   nvinfer1::ElementWiseOperation::kMAX);
+      if (row_scale == nullptr || row_scale->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 scale clamp");
+      }
+      auto* scaled = network_->addElementWise(
+          *act, *row_scale->getOutput(0), nvinfer1::ElementWiseOperation::kDIV);
+      if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 input normalization");
+      }
+      it = dynamic_fp8_inputs_
+               .emplace(act_tensor.Get(),
+                        DynamicFp8ScaledInput{scaled->getOutput(0),
+                                              row_scale->getOutput(0), nullptr})
+               .first;
+    }
+    DynamicFp8ScaledInput& entry = it->second;
+    nvinfer1::Dims scalar_0d{};
+    scalar_0d.nbDims = 0;
+    const float one = 1.0f;
+    const std::string out_tag = std::to_string(op.Outputs()[0].TensorIndex());
+    nvinfer1::ITensor* act_q = nullptr;
+    if (mode == DiffusionFp8DynamicInputs::kOneQuantize &&
+        entry.quantized != nullptr) {
+      act_q = entry.quantized;
+    } else {
+      LITERT_ASSIGN_OR_RETURN(
+          auto* q_scale,
+          AddFloatConstant(absl::MakeConstSpan(&one, 1), scalar_0d,
+                           "diffusion_fp8_dyn_q_scale_" + out_tag,
+                           nvinfer1::DataType::kFLOAT));
+      auto* q_layer = network_->addQuantize(*entry.scaled, *q_scale,
+                                            nvinfer1::DataType::kFP8);
+      if (q_layer == nullptr || q_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 quantize layer");
+      }
+      act_q = q_layer->getOutput(0);
+      ++dynamic_fp8_quantizes_;
+      if (mode == DiffusionFp8DynamicInputs::kOneQuantize) {
+        entry.quantized = act_q;
+      }
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* dq_scale,
+        AddFloatConstant(absl::MakeConstSpan(&one, 1), scalar_0d,
+                         "diffusion_fp8_dyn_dq_scale_" + out_tag,
+                         nvinfer1::DataType::kFLOAT));
+    auto* dq_layer =
+        network_->addDequantize(*act_q, *dq_scale, nvinfer1::DataType::kFLOAT);
+    if (dq_layer == nullptr || dq_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT dynamic FP8 dequantize layer");
+    }
+    auto* product = network_->addMatrixMultiply(
+        *dq_layer->getOutput(0), nvinfer1::MatrixOperation::kNONE,
+        *weights_dequantized, nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (product == nullptr || product->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT dynamic FP8 matrix multiply");
+    }
+    auto* rescaled =
+        network_->addElementWise(*product->getOutput(0), *entry.row_scale,
+                                 nvinfer1::ElementWiseOperation::kPROD);
+    if (rescaled == nullptr || rescaled->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT dynamic FP8 row rescale layer");
+    }
+    nvinfer1::ITensor* out = rescaled->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    if (flatten_input) {
+      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
+    }
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
+    if (op.Inputs().size() == 3) {
+      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, result_type));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
+      auto* sum = network_->addElementWise(
+          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT dynamic FP8 fully connected bias");
+      }
+      out = sum->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
+    if (count_as_narrow) {
+      ++narrow_product_fcs_lowered_;
+    } else {
+      ++dynamic_fp8_fcs_;
+    }
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // FULLY_CONNECTED over direct FLOAT8_E4M3FN constant weights [O, K] under
+  // the diffusion policy (IsDiffusionDirectFp8FullyConnected): rejects any
+  // E4M3FN NaN encoding (0x7F/0xFF) at build time naming the tensor, adds the
+  // kFP8 constant and TensorRT dequantize in the C6 product type (scale type
+  // follows the output type, axis 0 when per channel), and finishes via
+  // LowerFusedFp8QdqFullyConnected (when N14 matched),
+  // LowerDynamicFp8FullyConnected (when FP8_DYNAMIC_INPUTS is enabled and
+  // there is no static Q/DQ chain), or LowerDiffusionProductFullyConnected.
+  Expected<void> LowerDirectFp8FullyConnected(const Op& op) {
+    const Tensor weight_tensor = op.Inputs()[1];
+    const auto raw_bytes = weight_tensor.Weights().Bytes();
+    if (const auto nan_index = FindFp8E4M3FnNaNIndex(
+            reinterpret_cast<const uint8_t*>(raw_bytes.data()),
+            raw_bytes.size());
+        nan_index.has_value()) {
+      const std::string tensor_name =
+          weight_tensor.Name().empty()
+              ? "tensor_" + std::to_string(weight_tensor.TensorIndex())
+              : std::string(weight_tensor.Name());
+      return Error(kLiteRtStatusErrorInvalidArgument,
+                   "FP8 fully connected weight tensor '" + tensor_name +
+                       "' contains NaN encoding at element " +
+                       std::to_string(*nan_index));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* weights, GetTensor(weight_tensor));
+    if (weights->getType() != nvinfer1::DataType::kFP8) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "FP8 fully connected weights are not a TensorRT FP8 "
+                   "constant");
+    }
+    const auto weight_dims = weights->getDimensions();
+    if (weight_dims.nbDims != 2 || weight_dims.d[1] <= 0) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "FP8 fully connected weights must be rank-2");
+    }
+    if (auto fused = fused_fp8_qdq_fcs_.find(op.Get());
+        fused != fused_fp8_qdq_fcs_.end()) {
+      constexpr nvinfer1::DataType kQdqDequantType =
+          nvinfer1::DataType::kFLOAT;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* dequantized,
+          AddDequantizeTensor(weight_tensor, weights, kQdqDequantType));
+      return LowerFusedFp8QdqFullyConnected(op, fused->second, dequantized,
+                                            kQdqDequantType, weight_dims.d[1]);
+    }
+    const char* policy = std::getenv(kPartitionPolicyEnv);
+    const DiffusionActivations activations = CurrentDiffusionActivations();
+    const char* dynamic_env = std::getenv(kDiffusionFp8DynamicInputsEnv);
+    const Tensor input_tensor = op.Inputs()[0];
+    Fp8DynamicInputFacts dynamic_facts;
+    dynamic_facts.input_runtime_float32 =
+        !input_tensor.HasWeights() &&
+        input_tensor.ElementType() == litert::ElementType::Float32;
+    dynamic_facts.input_unquantized =
+        input_tensor.QTypeId() == kLiteRtQuantizationNone;
+    dynamic_facts.has_static_qdq_chain = HasStaticFp8QdqInput(op);
+    if (AcceptsFp8DynamicInputs(policy, activations, dynamic_env,
+                                dynamic_facts)) {
+      constexpr nvinfer1::DataType kQdqDequantType = nvinfer1::DataType::kFLOAT;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* dequantized,
+          AddDequantizeTensor(weight_tensor, weights, kQdqDequantType));
+      return LowerDynamicFp8FullyConnected(
+          op, dequantized, weight_dims.d[1],
+          PlanDiffusionFp8DynamicInputs(policy, activations, dynamic_env));
+    }
+    const nvinfer1::DataType product_type = DiffusionGemmDataType();
+    LITERT_ASSIGN_OR_RETURN(
+        auto* dequantized,
+        AddDequantizeTensor(weight_tensor, weights, product_type));
+    return LowerDiffusionProductFullyConnected(op, dequantized, product_type,
+                                               weight_dims.d[1]);
+  }
+
+  // Candidate H3: folds constant per-channel (axis 0, symmetric) INT8 FC
+  // weights [rows, cols] into an exact FLOAT32 TensorRT constant on the host.
+  // Returns nullptr when the weight tensor does not match that form.
+  Expected<nvinfer1::ITensor*> TryAddFoldedInt8PerChannelWeights(
+      const Tensor& weight_tensor) {
+    if (weight_tensor.ElementType() != litert::ElementType::Int8 ||
+        !weight_tensor.HasWeights() ||
+        weight_tensor.QTypeId() != kLiteRtQuantizationPerChannel) {
+      return nullptr;
+    }
+    LITERT_ASSIGN_OR_RETURN(auto type, weight_tensor.RankedTensorType());
+    const auto dims = type.Layout().Dimensions();
+    if (dims.size() != 2 || dims[0] <= 0 || dims[1] <= 0) {
+      return nullptr;
+    }
+    const auto q = weight_tensor.PerChannelQuantization();
+    const int64_t rows = dims[0];
+    const int64_t columns = dims[1];
+    if (q.quantized_dimension != 0 ||
+        static_cast<int64_t>(q.num_channels) != rows || q.scales == nullptr ||
+        q.zero_points == nullptr) {
+      return nullptr;
+    }
+    for (int64_t r = 0; r < rows; ++r) {
+      if (q.zero_points[r] != 0 || !(q.scales[r] > 0.0f) ||
+          !std::isfinite(q.scales[r])) {
+        return nullptr;
+      }
+    }
+    const auto raw_bytes = weight_tensor.Weights().Bytes();
+    const size_t num_elements =
+        static_cast<size_t>(rows) * static_cast<size_t>(columns);
+    if (raw_bytes.size() != num_elements) {
+      return nullptr;
+    }
+    owned_weights_.emplace_back(num_elements * sizeof(float));
+    auto& storage = owned_weights_.back();
+    DequantizePerChannelInt8ToFp32(
+        reinterpret_cast<const int8_t*>(raw_bytes.data()), rows, columns,
+        q.scales, reinterpret_cast<float*>(storage.data()));
+    nvinfer1::Dims trt_dims{};
+    trt_dims.nbDims = 2;
+    trt_dims.d[0] = rows;
+    trt_dims.d[1] = columns;
+    nvinfer1::Weights trt_weights{nvinfer1::DataType::kFLOAT, storage.data(),
+                                  static_cast<int64_t>(num_elements)};
+    auto* constant = network_->addConstant(trt_dims, trt_weights);
+    if (constant == nullptr || constant->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add folded FP32 constant for INT8 FC weights");
+    }
+    const std::string name = "diffusion_folded_int8_weights_" +
+                             std::to_string(weight_tensor.TensorIndex());
+    LITERT_RETURN_IF_ERROR(RegisterRefitWeight(trt_weights, name));
+    constant->getOutput(0)->setName(KeepName(UniqueName(name)));
+    return constant->getOutput(0);
+  }
+
+  struct DynamicInt8Input {
+    // [M, K] kINT8 IQuantize output (one per distinct model input tensor).
+    nvinfer1::ITensor* quantized = nullptr;
+    // [M, 1] kFLOAT per-row scale a = max(max|x_row| / 127, 1e-12).
+    nvinfer1::ITensor* row_scale = nullptr;
+  };
+
+  // Dynamic INT8 x per-row INT8 product lowering (used by candidate
+  // LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS=int8): host-requantizes
+  // per-row weights from direct FP8 or FLOAT16 to symmetric INT8 [-127, 127],
+  // computes per-token dynamic INT8 activation quantization (one IQuantize per
+  // distinct input tensor), and lowers IDequantize(xq, 1.0, kFLOAT) x
+  // IDequantize(q, s_w, axis 0, kFLOAT)^T -> Mul(a) -> [Unflatten] -> [Bias]
+  // -> [Act].
+  Expected<void> LowerInt8ProductFullyConnected(const Op& op,
+                                                const Int8ProductPlan& plan) {
+    const int64_t rows = plan.rows;
+    const int64_t cols = plan.cols;
+    const size_t weight_count =
+        static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const std::string weight_name =
+        plan.weights.Name().empty()
+            ? "tensor_" + std::to_string(plan.weights.TensorIndex())
+            : std::string(plan.weights.Name());
+
+    // Host per-row weight conversion to symmetric INT8 in [-127, 127].
+    owned_weights_.emplace_back(weight_count);
+    auto& q_storage = owned_weights_.back();
+    auto* q_data = reinterpret_cast<int8_t*>(q_storage.data());
+    std::vector<float> w_scales(static_cast<size_t>(rows), 1.0f);
+    std::vector<float> row_real(static_cast<size_t>(cols));
+
+    const auto raw_bytes = plan.weights.Weights().Bytes();
+    if (plan.weight_kind == Int8ProductWeightKind::kDirectFp8) {
+      if (const auto nan_index = FindFp8E4M3FnNaNIndex(
+              reinterpret_cast<const uint8_t*>(raw_bytes.data()),
+              raw_bytes.size());
+          nan_index.has_value()) {
+        return Error(kLiteRtStatusErrorInvalidArgument,
+                     "FP8 fully connected weight tensor '" + weight_name +
+                         "' contains NaN encoding at element " +
+                         std::to_string(*nan_index));
+      }
+      const auto* fp8_bytes =
+          reinterpret_cast<const uint8_t*>(raw_bytes.data());
+      const bool per_channel =
+          plan.weights.QTypeId() == kLiteRtQuantizationPerChannel;
+      const float per_tensor_scale =
+          per_channel ? 1.0f : plan.weights.PerTensorQuantization().scale;
+      const float* per_channel_scales =
+          per_channel ? plan.weights.PerChannelQuantization().scales : nullptr;
+      for (int64_t r = 0; r < rows; ++r) {
+        const float w_scale =
+            per_channel ? per_channel_scales[r] : per_tensor_scale;
+        const size_t base = static_cast<size_t>(r) * static_cast<size_t>(cols);
+        for (int64_t k = 0; k < cols; ++k) {
+          row_real[static_cast<size_t>(k)] =
+              Fp8E4M3FnBitsToFloat(fp8_bytes[base + static_cast<size_t>(k)]) *
+              w_scale;
+        }
+        w_scales[static_cast<size_t>(r)] = RequantizeRowToSymmetricInt8(
+            row_real.data(), static_cast<size_t>(cols), q_data + base);
+      }
+    } else {
+      const auto* fp16_bytes =
+          reinterpret_cast<const uint8_t*>(raw_bytes.data());
+      for (int64_t r = 0; r < rows; ++r) {
+        const size_t base = static_cast<size_t>(r) * static_cast<size_t>(cols);
+        for (int64_t k = 0; k < cols; ++k) {
+          uint16_t bits = 0;
+          std::memcpy(&bits, fp16_bytes + (base + static_cast<size_t>(k)) * 2,
+                      sizeof(bits));
+          const float value = HalfBitsToFloat(bits);
+          if (!std::isfinite(value)) {
+            return Error(kLiteRtStatusErrorInvalidArgument,
+                         "FLOAT16 fully connected weight tensor '" +
+                             weight_name + "' contains non-finite value");
+          }
+          row_real[static_cast<size_t>(k)] = value;
+        }
+        w_scales[static_cast<size_t>(r)] = RequantizeRowToSymmetricInt8(
+            row_real.data(), static_cast<size_t>(cols), q_data + base);
+      }
+    }
+
+    const std::string out_tag = std::to_string(op.Outputs()[0].TensorIndex());
+    nvinfer1::Dims w_dims{};
+    w_dims.nbDims = 2;
+    w_dims.d[0] = rows;
+    w_dims.d[1] = cols;
+    nvinfer1::Weights w_trt{nvinfer1::DataType::kINT8, q_storage.data(),
+                            static_cast<int64_t>(weight_count)};
+    auto* w_const = network_->addConstant(w_dims, w_trt);
+    if (w_const == nullptr || w_const->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT INT8 product weight constant");
+    }
+    w_const->getOutput(0)->setName(
+        KeepName(UniqueName("diffusion_int8_w_" + out_tag)));
+
+    nvinfer1::Dims w_scale_dims{};
+    w_scale_dims.nbDims = 1;
+    w_scale_dims.d[0] = rows;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* w_scale_tensor,
+        AddFloatConstant(absl::MakeConstSpan(w_scales), w_scale_dims,
+                         "diffusion_int8_w_scale_" + out_tag,
+                         nvinfer1::DataType::kFLOAT));
+    auto* w_dq = network_->addDequantize(
+        *w_const->getOutput(0), *w_scale_tensor, nvinfer1::DataType::kFLOAT);
+    if (w_dq == nullptr || w_dq->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT INT8 product weight dequantize");
+    }
+    w_dq->setAxis(0);
+
+    // Activation per-token dynamic INT8 quantization (one IQuantize per
+    // distinct source input tensor).
+    LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(plan.input));
+    const auto input_dims = input->getDimensions();
+    if (input_dims.nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for the input of an INT8 product "
+                   "fully connected op: a layer before it was rejected");
+    }
+    if (input_dims.d[input_dims.nbDims - 1] != cols) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "INT8 product fully connected input width does not match "
+                   "weights");
+    }
+    const bool flatten_input = input_dims.nbDims != 2;
+    auto it = int8_dynamic_inputs_.find(plan.input.Get());
+    if (it == int8_dynamic_inputs_.end()) {
+      nvinfer1::ITensor* act = input;
+      if (flatten_input) {
+        nvinfer1::Dims flat{};
+        flat.nbDims = 2;
+        flat.d[0] = 1;
+        for (int i = 0; i + 1 < input_dims.nbDims; ++i) {
+          if (input_dims.d[i] <= 0) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "INT8 product fully connected requires static input "
+                         "dimensions");
+          }
+          flat.d[0] *= input_dims.d[i];
+        }
+        flat.d[1] = cols;
+        LITERT_ASSIGN_OR_RETURN(act, ReshapeTensor(act, flat));
+      }
+      LITERT_ASSIGN_OR_RETURN(act,
+                              AddCastTensor(act, nvinfer1::DataType::kFLOAT));
+      auto* abs_layer =
+          network_->addUnary(*act, nvinfer1::UnaryOperation::kABS);
+      if (abs_layer == nullptr || abs_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product abs layer");
+      }
+      auto* max_layer = network_->addReduce(
+          *abs_layer->getOutput(0), nvinfer1::ReduceOperation::kMAX,
+          /*reduceAxes=*/uint32_t{1} << 1, /*keepDimensions=*/true);
+      if (max_layer == nullptr || max_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product row-max reduction");
+      }
+      nvinfer1::Dims scalar_2d{};
+      scalar_2d.nbDims = 2;
+      scalar_2d.d[0] = 1;
+      scalar_2d.d[1] = 1;
+      const std::string prefix =
+          "diffusion_int8_in_" + std::to_string(plan.input.TensorIndex()) + "_";
+      const float int8_max = kInt8SymmetricMax;
+      const float min_scale = kInt8DynamicMinScale;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_127,
+          AddFloatConstant(absl::MakeConstSpan(&int8_max, 1), scalar_2d,
+                           prefix + "127", nvinfer1::DataType::kFLOAT));
+      LITERT_ASSIGN_OR_RETURN(
+          auto* c_min,
+          AddFloatConstant(absl::MakeConstSpan(&min_scale, 1), scalar_2d,
+                           prefix + "min_scale", nvinfer1::DataType::kFLOAT));
+      auto* raw_scale =
+          network_->addElementWise(*max_layer->getOutput(0), *c_127,
+                                   nvinfer1::ElementWiseOperation::kDIV);
+      if (raw_scale == nullptr || raw_scale->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product scale division");
+      }
+      auto* row_scale =
+          network_->addElementWise(*raw_scale->getOutput(0), *c_min,
+                                   nvinfer1::ElementWiseOperation::kMAX);
+      if (row_scale == nullptr || row_scale->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product scale clamp");
+      }
+      auto* scaled = network_->addElementWise(
+          *act, *row_scale->getOutput(0), nvinfer1::ElementWiseOperation::kDIV);
+      if (scaled == nullptr || scaled->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product normalization");
+      }
+      nvinfer1::Dims scalar_0d{};
+      scalar_0d.nbDims = 0;
+      const float one = 1.0f;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* q_scale,
+          AddFloatConstant(absl::MakeConstSpan(&one, 1), scalar_0d,
+                           prefix + "q_scale", nvinfer1::DataType::kFLOAT));
+      auto* q_layer = network_->addQuantize(*scaled->getOutput(0), *q_scale,
+                                            nvinfer1::DataType::kINT8);
+      if (q_layer == nullptr || q_layer->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product quantize layer");
+      }
+      it = int8_dynamic_inputs_
+               .emplace(plan.input.Get(),
+                        DynamicInt8Input{q_layer->getOutput(0),
+                                         row_scale->getOutput(0)})
+               .first;
+    }
+
+    // Private IDequantize per product, directly feeding MatrixMultiply.
+    nvinfer1::Dims scalar_0d{};
+    scalar_0d.nbDims = 0;
+    const float act_dq_scale = 1.0f;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* dq_scale,
+        AddFloatConstant(absl::MakeConstSpan(&act_dq_scale, 1), scalar_0d,
+                         "diffusion_int8_dq_scale_" + out_tag,
+                         nvinfer1::DataType::kFLOAT));
+    auto* act_dq = network_->addDequantize(*it->second.quantized, *dq_scale,
+                                           nvinfer1::DataType::kFLOAT);
+    if (act_dq == nullptr || act_dq->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT INT8 product activation dequantize");
+    }
+    auto* product = network_->addMatrixMultiply(
+        *act_dq->getOutput(0), nvinfer1::MatrixOperation::kNONE,
+        *w_dq->getOutput(0), nvinfer1::MatrixOperation::kTRANSPOSE);
+    if (product == nullptr || product->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT INT8 product matrix multiply");
+    }
+    auto* rescaled =
+        network_->addElementWise(*product->getOutput(0), *it->second.row_scale,
+                                 nvinfer1::ElementWiseOperation::kPROD);
+    if (rescaled == nullptr || rescaled->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add TensorRT INT8 product row rescale");
+    }
+    nvinfer1::ITensor* out = rescaled->getOutput(0);
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    if (flatten_input) {
+      LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+      LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, output_dims));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto result_type,
+                            ConvertDataType(output_type.ElementType()));
+    LITERT_ASSIGN_OR_RETURN(out, AddCastTensor(out, result_type));
+    if (op.Inputs().size() == 3) {
+      LITERT_ASSIGN_OR_RETURN(auto* bias, GetTensor(op.Inputs()[2]));
+      LITERT_ASSIGN_OR_RETURN(bias, AddCastTensor(bias, result_type));
+      LITERT_RETURN_IF_ERROR(MatchElementwiseRanks(out, bias));
+      auto* sum = network_->addElementWise(
+          *out, *bias, nvinfer1::ElementWiseOperation::kSUM);
+      if (sum == nullptr || sum->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT INT8 product bias");
+      }
+      out = sum->getOutput(0);
+    }
+    LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
+    LITERT_ASSIGN_OR_RETURN(out, AddFusedActivation(out, activation));
+    ++narrow_product_fcs_lowered_;
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  Expected<void> LowerNarrowFp8ProductFullyConnected(
+      const Op& op, const Int8ProductPlan& plan) {
+    const int64_t rows = plan.rows;
+    const int64_t cols = plan.cols;
+    const size_t weight_count =
+        static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const std::string weight_name =
+        plan.weights.Name().empty()
+            ? "tensor_" + std::to_string(plan.weights.TensorIndex())
+            : std::string(plan.weights.Name());
+    const std::string out_tag = std::to_string(op.Outputs()[0].TensorIndex());
+    nvinfer1::Dims w_dims{};
+    w_dims.nbDims = 2;
+    w_dims.d[0] = rows;
+    w_dims.d[1] = cols;
+
+    nvinfer1::ITensor* w_dq_out = nullptr;
+    const auto raw_bytes = plan.weights.Weights().Bytes();
+    if (plan.weight_kind == Int8ProductWeightKind::kDirectFp8) {
+      if (const auto nan_index = FindFp8E4M3FnNaNIndex(
+              reinterpret_cast<const uint8_t*>(raw_bytes.data()),
+              raw_bytes.size());
+          nan_index.has_value()) {
+        return Error(kLiteRtStatusErrorInvalidArgument,
+                     "FP8 fully connected weight tensor '" + weight_name +
+                         "' contains NaN encoding at element " +
+                         std::to_string(*nan_index));
+      }
+      owned_weights_.emplace_back(weight_count);
+      auto& fp8_storage = owned_weights_.back();
+      std::memcpy(fp8_storage.data(), raw_bytes.data(), weight_count);
+      nvinfer1::Weights w_trt{nvinfer1::DataType::kFP8, fp8_storage.data(),
+                              static_cast<int64_t>(weight_count)};
+      auto* w_const = network_->addConstant(w_dims, w_trt);
+      if (w_const == nullptr || w_const->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT narrow FP8 weight constant");
+      }
+      w_const->getOutput(0)->setName(
+          KeepName(UniqueName("diffusion_narrow_fp8_w_" + out_tag)));
+      const bool per_channel =
+          plan.weights.QTypeId() == kLiteRtQuantizationPerChannel;
+      nvinfer1::ITensor* scale_tensor = nullptr;
+      if (per_channel) {
+        const auto q = plan.weights.PerChannelQuantization();
+        nvinfer1::Dims s_dims{};
+        s_dims.nbDims = 1;
+        s_dims.d[0] = rows;
+        LITERT_ASSIGN_OR_RETURN(
+            scale_tensor,
+            AddFloatConstant(absl::MakeConstSpan(q.scales, rows), s_dims,
+                             "diffusion_narrow_fp8_w_scale_" + out_tag,
+                             nvinfer1::DataType::kFLOAT));
+      } else {
+        const float s = plan.weights.PerTensorQuantization().scale;
+        nvinfer1::Dims s_dims{};
+        s_dims.nbDims = 0;
+        LITERT_ASSIGN_OR_RETURN(
+            scale_tensor,
+            AddFloatConstant(absl::MakeConstSpan(&s, 1), s_dims,
+                             "diffusion_narrow_fp8_w_scale_" + out_tag,
+                             nvinfer1::DataType::kFLOAT));
+      }
+      auto* w_dq = network_->addDequantize(
+          *w_const->getOutput(0), *scale_tensor, nvinfer1::DataType::kFLOAT);
+      if (w_dq == nullptr || w_dq->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT narrow FP8 weight dequantize");
+      }
+      if (per_channel) {
+        w_dq->setAxis(0);
+      }
+      w_dq_out = w_dq->getOutput(0);
+    } else {
+      owned_weights_.emplace_back(weight_count);
+      auto& fp8_storage = owned_weights_.back();
+      auto* q_data = reinterpret_cast<uint8_t*>(fp8_storage.data());
+      std::vector<float> w_scales(static_cast<size_t>(rows), 1.0f);
+      std::vector<float> row_real(static_cast<size_t>(cols));
+      const auto* fp16_bytes =
+          reinterpret_cast<const uint8_t*>(raw_bytes.data());
+      for (int64_t r = 0; r < rows; ++r) {
+        const size_t base = static_cast<size_t>(r) * static_cast<size_t>(cols);
+        for (int64_t k = 0; k < cols; ++k) {
+          uint16_t bits = 0;
+          std::memcpy(&bits, fp16_bytes + (base + static_cast<size_t>(k)) * 2,
+                      sizeof(bits));
+          const float value = HalfBitsToFloat(bits);
+          if (!std::isfinite(value)) {
+            return Error(kLiteRtStatusErrorInvalidArgument,
+                         "FLOAT16 fully connected weight tensor '" +
+                             weight_name + "' contains non-finite value");
+          }
+          row_real[static_cast<size_t>(k)] = value;
+        }
+        w_scales[static_cast<size_t>(r)] = RequantizeRowToFp8E4M3Fn(
+            row_real.data(), static_cast<size_t>(cols), q_data + base);
+      }
+      nvinfer1::Weights w_trt{nvinfer1::DataType::kFP8, fp8_storage.data(),
+                              static_cast<int64_t>(weight_count)};
+      auto* w_const = network_->addConstant(w_dims, w_trt);
+      if (w_const == nullptr || w_const->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT narrow FP8 weight constant");
+      }
+      w_const->getOutput(0)->setName(
+          KeepName(UniqueName("diffusion_narrow_fp8_w_" + out_tag)));
+      nvinfer1::Dims s_dims{};
+      s_dims.nbDims = 1;
+      s_dims.d[0] = rows;
+      LITERT_ASSIGN_OR_RETURN(
+          auto* scale_tensor,
+          AddFloatConstant(absl::MakeConstSpan(w_scales), s_dims,
+                           "diffusion_narrow_fp8_w_scale_" + out_tag,
+                           nvinfer1::DataType::kFLOAT));
+      auto* w_dq = network_->addDequantize(
+          *w_const->getOutput(0), *scale_tensor, nvinfer1::DataType::kFLOAT);
+      if (w_dq == nullptr || w_dq->getOutput(0) == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Failed to add TensorRT narrow FP8 weight dequantize");
+      }
+      w_dq->setAxis(0);
+      w_dq_out = w_dq->getOutput(0);
+    }
+
+    return LowerDynamicFp8FullyConnected(
+        op, w_dq_out, cols, DiffusionFp8DynamicInputs::kOneQuantize, plan.input,
+        /*count_as_narrow=*/true);
+  }
+
   Expected<void> LowerFullyConnected(const Op& op) {
+    {
+      // First, ahead of every CUDA plugin branch below.
+      std::vector<float> block_scales;
+      if (const auto native = NativeBlockwiseFullyConnected(op, &block_scales);
+          native.has_value()) {
+        return LowerNativeBlockwiseFullyConnected(op, *native, block_scales);
+      }
+    }
+    if (auto narrow_fc = narrow_product_fcs_.find(op.Get());
+        narrow_fc != narrow_product_fcs_.end()) {
+      if (narrow_fc->second.mode == DiffusionNarrowProducts::kInt8) {
+        return LowerInt8ProductFullyConnected(op, narrow_fc->second.product);
+      }
+      return LowerNarrowFp8ProductFullyConnected(op, narrow_fc->second.product);
+    }
+    if (auto it = dequantized_fp16_constants_.find(op.Inputs()[1].Get());
+        it != dequantized_fp16_constants_.end()) {
+      const auto weight_dims = it->second->getDimensions();
+      if (weight_dims.nbDims != 2 || weight_dims.d[1] <= 0) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "Dequantized FP16 fully connected weights must be rank-2");
+      }
+      const nvinfer1::DataType product_type = DiffusionGemmDataType();
+      LITERT_ASSIGN_OR_RETURN(auto* weights,
+                              AddCastTensor(it->second, product_type));
+      return LowerDiffusionProductFullyConnected(op, weights, product_type,
+                                                 weight_dims.d[1]);
+    }
+    {
+      LITERT_ASSIGN_OR_RETURN(const bool direct_fp8,
+                              IsDiffusionDirectFp8FullyConnected(op));
+      if (direct_fp8) {
+        return LowerDirectFp8FullyConnected(op);
+      }
+    }
     if (auto fused = fused_gemv_outputs_.find(op.Get());
         fused != fused_gemv_outputs_.end()) {
       return FinishFullyConnected(op, fused->second, ModeFloatType());
     }
     LITERT_ASSIGN_OR_RETURN(auto* input, GetTensor(op.Inputs()[0]));
+    // TensorRT reports a layer it rejects (operand types that do not match,
+    // say) when the network is built, and until then gives the tensors behind
+    // that layer no dimensions. The shape arithmetic below indexes with the
+    // rank.
+    if (input->getDimensions().nbDims < 1) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "TensorRT has no shape for the input of a fully connected "
+                   "op: a layer before it was rejected");
+    }
     // TensorRT executes sub-byte weight-only quantization (INT4) only with
     // half-precision activations, so those matmuls compute in FP16. Wider
     // weight types keep FP32 compute.
@@ -14433,9 +18533,10 @@ class TensorRtGraphBuilder {
         !static_m_is_one && rows > 1 && BatchedGemvTakes(rows);
     // INT4 projections read their RMS norm's input and apply the norm in
     // the kernel (FindNormFusion).
+    const bool allow_llm_gemv_plugins = !DiffusionPolicyRequested();
     std::optional<NormFusion> norm;
     if (op.Inputs()[1].ElementType() == litert::ElementType::Int4 &&
-        Fp16ActivationsEnabled() &&
+        Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
         predequant_mode == PredequantMode::kCudaGemv) {
       const auto in_dims = input->getDimensions();
       LITERT_ASSIGN_OR_RETURN(
@@ -14445,7 +18546,7 @@ class TensorRtGraphBuilder {
     nvinfer1::ITensor* gemv_input = norm.has_value() ? norm->input : input;
     // A gated pair runs as one launch: the GEMM over many rows, the
     // blockwise GEMV's gate mode over a few.
-    if (Fp16ActivationsEnabled() &&
+    if (Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
         predequant_mode == PredequantMode::kCudaGemv && sub_byte_weights &&
         (cuda_gemm || (blockwise && (static_m_is_one || cuda_batched_gemv)))) {
       if (const auto pair = FindGatedFeedForward(op); pair.has_value()) {
@@ -14474,7 +18575,7 @@ class TensorRtGraphBuilder {
             op.Inputs()[1].TensorIndex(), gated.Error().Message().c_str());
       }
     }
-    if (Fp16ActivationsEnabled() &&
+    if (Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
         predequant_mode == PredequantMode::kCudaGemv &&
         ((sub_byte_weights &&
           (static_m_is_one || cuda_batched_gemv ||
@@ -14515,7 +18616,8 @@ class TensorRtGraphBuilder {
                    "Blockwise weights need the CUDA GEMV path (BF16 "
                    "activations, cuda_gemv predequantization)");
     }
-    if (Fp16ActivationsEnabled() && predequant_mode != PredequantMode::kOff &&
+    if (Fp16ActivationsEnabled() && allow_llm_gemv_plugins &&
+        predequant_mode != PredequantMode::kOff &&
         predequant_mode != PredequantMode::kCudaGemv && static_m_is_one &&
         (op.Inputs()[1].ElementType() == litert::ElementType::Int8 ||
          op.Inputs()[1].ElementType() == litert::ElementType::Int4 ||
@@ -14534,6 +18636,19 @@ class TensorRtGraphBuilder {
                    "Predequantized FC weights unavailable for tensor %u: %s",
                    op.Inputs()[1].TensorIndex(),
                    predequantized.Error().Message().c_str());
+      }
+    }
+    bool folded_int8_weights = false;
+    if (weights == nullptr && byte_weights &&
+        IsFloatLike(op.Inputs()[0].ElementType()) &&
+        UseDiffusionFoldInt8Weights(
+            std::getenv(kPartitionPolicyEnv), CurrentDiffusionActivations(),
+            std::getenv(kDiffusionFoldInt8WeightsEnv))) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto* folded, TryAddFoldedInt8PerChannelWeights(op.Inputs()[1]));
+      if (folded != nullptr) {
+        weights = folded;
+        folded_int8_weights = true;
       }
     }
     if (weights == nullptr) {
@@ -14583,11 +18698,60 @@ class TensorRtGraphBuilder {
       LITERT_ASSIGN_OR_RETURN(
           input, AddDequantizeTensor(op.Inputs()[0], input, compute_type));
     }
-    if (!Fp16ActivationsEnabled() &&
+    if (!Fp16ActivationsEnabled() && !folded_int8_weights &&
         !IsFloatLike(op.Inputs()[1].ElementType())) {
       LITERT_ASSIGN_OR_RETURN(
           weights, AddDequantizeTensor(op.Inputs()[1], weights, compute_type,
                                        weight_scale_multiplier));
+    }
+    nvinfer1::ITensor* hybrid_row_scale = nullptr;
+    if (byte_weights &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32 &&
+        UseDiffusionHybridInputs(std::getenv(kPartitionPolicyEnv),
+                                 Fp16ActivationsEnabled(),
+                                 std::getenv(kDiffusionHybridInputsEnv))) {
+      LITERT_ASSIGN_OR_RETURN(
+          auto hybrid,
+          AddHybridInputQuantization(input, op.Inputs()[0].TensorIndex()));
+      input = hybrid.quantized;
+      hybrid_row_scale = hybrid.row_scale;
+    }
+    Fp16RuntimeFcFacts runtime_fc_facts;
+    runtime_fc_facts.input_runtime_float32 =
+        !op.Inputs()[0].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[0].Get()) == 0 &&
+        op.Inputs()[0].ElementType() == litert::ElementType::Float32 &&
+        op.Inputs()[0].QTypeId() == kLiteRtQuantizationNone;
+    runtime_fc_facts.weights_runtime_float32_rank2 =
+        !op.Inputs()[1].HasWeights() &&
+        dequantized_fp16_constants_.count(op.Inputs()[1].Get()) == 0 &&
+        op.Inputs()[1].ElementType() == litert::ElementType::Float32 &&
+        op.Inputs()[1].QTypeId() == kLiteRtQuantizationNone &&
+        weights->getDimensions().nbDims == 2;
+    runtime_fc_facts.output_float32 =
+        op.Outputs()[0].ElementType() == litert::ElementType::Float32 &&
+        op.Outputs()[0].QTypeId() == kLiteRtQuantizationNone;
+    runtime_fc_facts.no_bias = op.Inputs().size() == 2;
+    runtime_fc_facts.no_fused_activation = HasNoFusedActivation(op);
+    const bool fp16_runtime_fc =
+        UseDiffusionFp16RuntimeFc(
+            std::getenv(kPartitionPolicyEnv), Fp16ActivationsEnabled(),
+            std::getenv(kDiffusionFp16AttentionEnv),
+            std::getenv(kDiffusionFp16RuntimeFcEnv), runtime_fc_facts) &&
+        input->getType() == nvinfer1::DataType::kFLOAT &&
+        weights->getType() == nvinfer1::DataType::kFLOAT;
+    int runtime_fc_shift = 0;
+    if (fp16_runtime_fc) {
+      runtime_fc_shift = DiffusionGemmShift(nvinfer1::DataType::kHALF);
+      if (runtime_fc_shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            weights, AddFp32ScalarMultiply(
+                         weights, std::ldexp(1.0f, -runtime_fc_shift),
+                         "diffusion_runtime_fc_preshift_" +
+                             std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+      compute_type = nvinfer1::DataType::kHALF;
+      ++fp16_runtime_fcs_;
     }
     LITERT_ASSIGN_OR_RETURN(input, AddCastTensor(input, compute_type));
     LITERT_ASSIGN_OR_RETURN(weights, AddCastTensor(weights, compute_type));
@@ -14624,11 +18788,26 @@ class TensorRtGraphBuilder {
                    "Failed to add TensorRT fully connected matmul layer");
     }
     nvinfer1::ITensor* out = layer->getOutput(0);
+    if (fp16_runtime_fc) {
+      LITERT_ASSIGN_OR_RETURN(out,
+                              AddCastTensor(out, nvinfer1::DataType::kFLOAT));
+      if (runtime_fc_shift > 0) {
+        LITERT_ASSIGN_OR_RETURN(
+            out, AddFp32ScalarMultiply(
+                     out, std::ldexp(1.0f, runtime_fc_shift),
+                     "diffusion_runtime_fc_postshift_" +
+                         std::to_string(op.Outputs()[0].TensorIndex())));
+      }
+      compute_type = nvinfer1::DataType::kFLOAT;
+    }
     if (flatten_input) {
       LITERT_ASSIGN_OR_RETURN(auto out_type,
                               op.Outputs()[0].RankedTensorType());
       LITERT_ASSIGN_OR_RETURN(auto out_dims, ConvertDims(out_type));
       LITERT_ASSIGN_OR_RETURN(out, ReshapeTensor(out, out_dims));
+    }
+    if (hybrid_row_scale != nullptr) {
+      LITERT_ASSIGN_OR_RETURN(out, ApplyHybridRowScale(out, hybrid_row_scale));
     }
     return FinishFullyConnected(op, out, compute_type);
   }
@@ -15001,8 +19180,13 @@ class TensorRtGraphBuilder {
   }
 
   Expected<void> LowerConv2d(const Op& op) {
-    LITERT_ASSIGN_OR_RETURN(auto* input_nhwc, GetTensor(op.Inputs()[0]));
-    LITERT_ASSIGN_OR_RETURN(auto* input_nchw, TransposeNhcwToNchw(input_nhwc));
+    const HalfAware half_aware(this);
+    // NCHW twins: the convolution reads the twin of its input as it is.
+    nvinfer1::ITensor* input_nchw = NchwTwin(op.Inputs()[0]);
+    if (input_nchw == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(auto* input_nhwc, GetTensor(op.Inputs()[0]));
+      LITERT_ASSIGN_OR_RETURN(input_nchw, TransposeNhcwToNchw(input_nhwc));
+    }
     LITERT_ASSIGN_OR_RETURN(auto filter_type,
                             op.Inputs()[1].RankedTensorType());
     const auto filter_dims = filter_type.Layout().Dimensions();
@@ -15015,6 +19199,35 @@ class TensorRtGraphBuilder {
     if (op.Inputs().size() == 3) {
       LITERT_ASSIGN_OR_RETURN(bias_weights, MakeWeights(op.Inputs()[2]));
     }
+    if (UseDiffusionFp16Conv(std::getenv(kPartitionPolicyEnv),
+                             CurrentDiffusionActivations(),
+                             std::getenv(kDiffusionFp16ConvEnv)) &&
+        kernel_weights.type == nvinfer1::DataType::kFLOAT &&
+        (bias_weights.values == nullptr ||
+         bias_weights.type == nvinfer1::DataType::kFLOAT)) {
+      const auto to_fp16 = [&](nvinfer1::Weights* weights) {
+        if (weights->values == nullptr || weights->count <= 0) {
+          return;
+        }
+        const size_t count = static_cast<size_t>(weights->count);
+        owned_weights_.emplace_back(count * sizeof(uint16_t));
+        auto& storage = owned_weights_.back();
+        ConvertFloat32ToFp16Bits(static_cast<const float*>(weights->values),
+                                 count,
+                                 reinterpret_cast<uint16_t*>(storage.data()));
+        weights->type = nvinfer1::DataType::kHALF;
+        weights->values = storage.data();
+      };
+      to_fp16(&kernel_weights);
+      to_fp16(&bias_weights);
+    }
+
+    // TensorRT wants the input of a convolution in the type of its filter.
+    // With 16-bit activations the input of an FP32 filter arrives in FP16 or
+    // BF16: the convolution computes in the filter's type, and its result
+    // returns to the type of the activations below.
+    LITERT_ASSIGN_OR_RETURN(input_nchw,
+                            AddCastTensor(input_nchw, kernel_weights.type));
 
     nvinfer1::Dims kernel_dims{};
     kernel_dims.nbDims = 2;
@@ -15066,6 +19279,26 @@ class TensorRtGraphBuilder {
     LITERT_ASSIGN_OR_RETURN(auto activation, GetFusedActivation(op));
     LITERT_ASSIGN_OR_RETURN(auto* conv_output,
                             AddFusedActivation(conv->getOutput(0), activation));
+    nvinfer1::DataType result_type = ModeFloatType();
+    if (!Fp16ActivationsEnabled()) {
+      LITERT_ASSIGN_OR_RETURN(auto output_type,
+                              op.Outputs()[0].RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(result_type,
+                              ConvertDataType(output_type.ElementType()));
+    }
+    if (fp16_islands_ && kernel_weights.type == nvinfer1::DataType::kHALF &&
+        result_type == nvinfer1::DataType::kFLOAT && HasFloat32Result(op)) {
+      // FP16 islands: the FLOAT32 result of a convolution that computed in
+      // FP16 is not cast back, it enters the tensor map as an island value.
+      // A result the model states in another type keeps that type.
+      result_type = nvinfer1::DataType::kHALF;
+    }
+    LITERT_ASSIGN_OR_RETURN(conv_output,
+                            AddCastTensor(conv_output, result_type));
+    if (nchw_twins_) {
+      // NCHW twins: the result of the convolution is the twin of its output.
+      return SetNchwTwin(op.Outputs()[0], conv_output);
+    }
     LITERT_ASSIGN_OR_RETURN(auto* output_nhwc,
                             TransposeNchwToNhwc(conv_output));
     return SetOutputTensor(op.Outputs()[0], output_nhwc);
@@ -23986,6 +28219,14 @@ class TensorRtGraphBuilder {
     if (unlowered_ops_.count(op.Get()) != 0) {
       return {};
     }
+    if (auto core = diffusion_norm_cores_.find(op.Get());
+        core != diffusion_norm_cores_.end()) {
+      return LowerDiffusionNormCore(op, core->second);
+    }
+    if (auto hs = half_scores_anchors_.find(op.Get());
+        hs != half_scores_anchors_.end()) {
+      return LowerDiffusionHalfScores(op, hs->second);
+    }
     switch (op.Code()) {
       case kLiteRtOpCodeTflAdd:
       case kLiteRtOpCodeTflMul:
@@ -23994,6 +28235,8 @@ class TensorRtGraphBuilder {
       case kLiteRtOpCodeTflMaximum:
       case kLiteRtOpCodeTflMinimum:
         return LowerElementwise(op);
+      case kLiteRtOpCodeTflSquaredDifference:
+        return LowerSquaredDifference(op);
       case kLiteRtOpCodeTflLess:
       case kLiteRtOpCodeTflGreater:
       case kLiteRtOpCodeTflGreaterEqual:
@@ -24059,6 +28302,9 @@ class TensorRtGraphBuilder {
       case kLiteRtOpCodeTflCumsum:
         return LowerCumsum(op);
       case kLiteRtOpCodeTflEmbeddingLookup:
+        if (DiffusionPolicyRequested()) {
+          return LowerDiffusionEmbeddingLookup(op);
+        }
         return LowerEmbeddingLookup(op);
       case kLiteRtOpCodeTflDepthwiseConv2d:
         return LowerDepthwiseConv2d(op);
@@ -24076,6 +28322,8 @@ class TensorRtGraphBuilder {
         return LowerFloorMod(op);
       case kLiteRtOpCodeTflConv2d:
         return LowerConv2d(op);
+      case kLiteRtOpCodeTflResizeNearestNeighbor:
+        return LowerResizeNearestNeighbor(op);
       case kLiteRtOpCodeShloComposite:
         return LowerComposite(op);
       case kLiteRtOpCodeTflCustom:
@@ -24097,6 +28345,38 @@ class TensorRtGraphBuilder {
   std::vector<OwnedRefitWeight> owned_refit_weights_;
   std::vector<TrtPtr<nvinfer1::IPluginV3>> owned_plugins_;
   std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> tensor_map_;
+  // FP16 islands (LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS,
+  // diffusion_lowering.h), engaged for a subgraph by FindDiffusionFp16Islands.
+  // While engaged, tensor_map_ may hold a FLOAT32 value of the model as an
+  // FP16 tensor: an island value (IsIslandValue). A lowering that declares
+  // itself half-aware (HalfAware) reads it as it is; every other lowering
+  // reads its FP32 view through GetTensor, and so sees the types it sees
+  // without the switch.
+  bool fp16_islands_ = false;
+  bool half_aware_ = false;
+  // The FP32 views handed out so far: one cast for each island value, by the
+  // FP16 tensor it views.
+  std::unordered_map<nvinfer1::ITensor*, nvinfer1::ITensor*> island_fp32_views_;
+  // Bounds on the magnitude of island values, where the builder knows one
+  // (PlanIslandElementwise).
+  std::unordered_map<nvinfer1::ITensor*, float> island_bounds_;
+  // The norm cores of the subgraph, by their apply op
+  // (FindDiffusionNormCores).
+  std::unordered_map<LiteRtOp, DiffusionNormCoreMatch> diffusion_norm_cores_;
+  // The elementwise ops with an island value among their operands: those that
+  // computed in FP16, and those that went back to FP32.
+  size_t island_elementwise_fp16_ = 0;
+  size_t island_elementwise_fp32_ = 0;
+  // NCHW twins (LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS,
+  // diffusion_lowering.h), engaged for a subgraph by FindDiffusionNchwTwins.
+  // While engaged, a rank-4 NHWC tensor of the model may be held here as its
+  // twin, the same values in NCHW order, with no entry in tensor_map_. A
+  // lowering that computes on twins reads it with NchwTwin; GetTensor gives
+  // every other lowering the NHWC tensor, transposed from the twin once.
+  bool nchw_twins_ = false;
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> nchw_twin_map_;
+  // The NHWC tensors transposed from a twin for a lowering that asked.
+  size_t nchw_twin_transposes_ = 0;
   // In FP16/BF16 activation mode, FP32 views of the floats a model derives
   // from integer positions: casts, then arithmetic and data movement up to
   // sin/cos (rotary angles) or a cast back to integers (cache update offsets).
@@ -24281,6 +28561,43 @@ class TensorRtGraphBuilder {
   // materialized lazily at each consumer (FindLazySliceFanoutBmmBlocks).
   std::vector<LazyFanoutBmmGroup> lazy_fanout_bmm_groups_;
   std::unordered_map<LiteRtTensor, LazyFanoutSlice> lazy_fanout_slices_;
+  // Output of a diffusion-policy DEQUANTIZE(FLOAT16 const -> FLOAT32) mapped
+  // to the underlying kHALF constant (LowerDequantize / LowerFullyConnected /
+  // GetTensor).
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*>
+      dequantized_fp16_constants_;
+  // Cached per-row dynamic int8 hybrid input quantization (k, 1/inv) keyed by
+  // the FP32 TensorRT activation tensor so shared inputs (e.g. Q/K/V) compute
+  // the quantization once.
+  std::unordered_map<nvinfer1::ITensor*, HybridInputQuantized>
+      hybrid_quantized_inputs_;
+  // Direct FP8 constant FULLY_CONNECTED ops whose preceding single-consumer
+  // QUANTIZE(FP8) -> DEQUANTIZE activation chain is fused by N14.
+  std::unordered_map<LiteRtOp, FusedFp8QdqFc> fused_fp8_qdq_fcs_;
+  // Under LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED=1: the output of
+  // the TensorRT quantize of a fused chain, by the model's QUANTIZE output,
+  // for the products of the chain after the first.
+  std::unordered_map<LiteRtTensor, nvinfer1::ITensor*>
+      shared_fp8_qdq_quantizes_;
+  // Under LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS: per-input
+  // normalized [M, K] activation, [M, 1] row scale, and (under =1) shared
+  // kFP8 IQuantize output, keyed by the model's input tensor.
+  std::unordered_map<LiteRtTensor, DynamicFp8ScaledInput> dynamic_fp8_inputs_;
+  size_t dynamic_fp8_fcs_ = 0;
+  size_t dynamic_fp8_quantizes_ = 0;
+  // Under LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS: cached per-input
+  // dynamic INT8 activation quantizations and planned narrow FCs.
+  std::unordered_map<LiteRtTensor, DynamicInt8Input> int8_dynamic_inputs_;
+  DiffusionNarrowProducts narrow_products_mode_ = DiffusionNarrowProducts::kOff;
+  std::unordered_map<LiteRtOp, NarrowProductPlan> narrow_product_fcs_;
+  size_t narrow_product_fcs_lowered_ = 0;
+  size_t narrow_bypassed_pairs_ = 0;
+  size_t fp16_runtime_fcs_ = 0;
+  std::unordered_map<LiteRtOp, DiffusionHalfScoresChain> half_scores_anchors_;
+  std::unordered_set<LiteRtOp> half_scores_p2_ops_;
+  size_t half_scores_chains_lowered_ = 0;
+  size_t folded_int4_fcs_ = 0;
+  bool warned_gemm_shift_ = false;
 
   // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
   // megakernel's lowering, as members of this builder.
@@ -24296,6 +28613,11 @@ class TensorRtGraphBuilder {
 }  // namespace
 
 bool TensorRtSharedWeightsEnabled() {
+  // Never under the diffusion partition policy, whose plans carry their own
+  // weights (diffusion_lowering.h).
+  if (!SharedWeightPlansAllowed(std::getenv(kPartitionPolicyEnv))) {
+    return false;
+  }
   // On by default when a weight store can hold the plans' packed weights: an
   // AOT cache directory, the model file the store maps (compiler_plugin.cc,
   // CreateWeightStore) and the store not turned off. Without the store, shared
@@ -24323,6 +28645,9 @@ bool IsTensorRtOpSupported(const Op& op) {
     case kLiteRtOpCodeTflMaximum:
     case kLiteRtOpCodeTflMinimum:
       result = IsElementwiseSupported(op);
+      break;
+    case kLiteRtOpCodeTflSquaredDifference:
+      result = IsSquaredDifferenceSupported(op);
       break;
     case kLiteRtOpCodeTflLess:
     case kLiteRtOpCodeTflGreater:
@@ -24445,6 +28770,9 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflConv2d:
       result = IsConv2dSupported(op);
+      break;
+    case kLiteRtOpCodeTflResizeNearestNeighbor:
+      result = IsResizeNearestNeighborSupported(op);
       break;
     case kLiteRtOpCodeShloComposite:
       result = IsCompositeSupported(op);

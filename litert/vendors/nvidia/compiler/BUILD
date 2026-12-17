@@ -1373,6 +1373,22 @@ cc_test(
     ],
 )
 
+# The "diffusion" partition policy: what the plugin decides differently for
+# the graphs of an image generation model. Free of TensorRT.
+cc_library(
+    name = "diffusion_lowering",
+    hdrs = ["diffusion_lowering.h"],
+)
+
+cc_test(
+    name = "diffusion_lowering_test",
+    srcs = ["diffusion_lowering_test.cc"],
+    deps = [
+        ":diffusion_lowering",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The model of the partition call in progress, through which a predicate over
 # a composite reads its decomposition.
 cc_library(
@@ -1730,6 +1746,7 @@ cc_library(
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
+        ":diffusion_lowering",
         ":gated_delta_plugin",
         ":gated_delta_rotated_join",
         ":gated_delta_row_states",
@@ -1802,6 +1819,125 @@ cc_library(
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+# Single-op graphs of the shapes of a FLUX.2 export and scalar reference loops
+# shared between the build-only and GPU numeric tests.
+cc_library(
+    name = "flux_lowering_test_graphs",
+    testonly = True,
+    hdrs = ["flux_lowering_test_graphs.h"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":diffusion_lowering",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:windows_compat",
+        "//tflite/schema:schema_fbs",
+    ],
+)
+
+# Builds plans for single-op graphs of the shapes of a FLUX.2 export under the
+# diffusion partition policy. Build only: it needs the TensorRT-RTX library
+# (run the binary with the library on LD_LIBRARY_PATH) and no GPU.
+cc_test(
+    name = "flux_lowering_build_test",
+    srcs = ["flux_lowering_build_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":flux_lowering_test_graphs",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Executes plans built for single-op graphs of the shapes of a FLUX.2 export
+# under the diffusion partition policy on a GPU and compares each output with
+# its scalar C++ reference (C3c).
+cc_test(
+    name = "flux_lowering_gpu_test",
+    srcs = ["flux_lowering_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":flux_lowering_test_graphs",
+        ":tensorrt_graph_builder",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Builds one block of a single-stream diffusion transformer under the
+# diffusion partition policy, in each form of its weights and under each of a
+# few sets of environment variables, runs it on a GPU and prints its time, the
+# time of each of its layers and the engine information. --bench_build_only
+# stops after the builds and needs no GPU.
+cc_test(
+    name = "diffusion_block_bench_gpu_test",
+    srcs = ["diffusion_block_bench_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":diffusion_lowering",
+        ":flux_lowering_test_graphs",
+        ":tensorrt_graph_builder",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model:model_load",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
     ],
 )
 
@@ -1989,6 +2125,45 @@ cc_test(
     ],
 )
 
+# What the plugin reports under the diffusion partition policy. It needs the
+# TensorRT-RTX library (run the binary with the library on LD_LIBRARY_PATH)
+# and no GPU.
+cc_test(
+    name = "diffusion_plugin_test",
+    srcs = ["diffusion_plugin_test.cc"],
+    # As for compiler_plugin_test: naming the entry point makes the Windows
+    # linker load the plugin's object from its static library.
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":compiler_plugin",
+        ":diffusion_lowering",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/core/model",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia:windows_compat",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 litert_dynamic_lib(
     name = "compiler_plugin",
     srcs = ["compiler_plugin.cc"],
@@ -2022,6 +2197,7 @@ litert_dynamic_lib(
         ":argmax_head",
         ":aux_stream_policy",
         ":decomposition_source",
+        ":diffusion_lowering",
         ":qsa_position_preamble",
         ":state_readers",
         ":tensorrt_graph_builder",
@@ -2053,6 +2229,7 @@ litert_dynamic_lib(
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia:cuda_vmm",
         "//litert/vendors/nvidia:memory_profile",
+        "//litert/vendors/nvidia:tensorrt_runtime",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/experimental/megakernel:megakernel_lowering",
         "@local_tensorrt_rtx//:tensorrt_rtx_headers",

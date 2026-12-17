@@ -60,6 +60,7 @@
 #include "litert/vendors/nvidia/compiler/argmax_head.h"
 #include "litert/vendors/nvidia/compiler/aux_stream_policy.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
+#include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
@@ -72,6 +73,7 @@
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "NvInferRuntime.h"
 #include "NvInferVersion.h"
+#include "litert/vendors/nvidia/tensorrt_runtime.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -103,6 +105,7 @@ enum class PartitionPolicy {
   kQwen35,
   kCompute,
   kAll,
+  kDiffusion,
 };
 
 std::string PartitionName(int index) {
@@ -281,7 +284,10 @@ bool LogUnsupportedOps() {
 // default the ops of the transformer exports the plugin is validated on
 // (IsValidatedLlmTensorRtOp); "safe" keeps a few elementwise ops in at most 8
 // islands, for a graph none of those exports resembles, and "gemma4" and
-// "qwen3_5" name the lists the default merges. An unknown value is "safe".
+// "qwen3_5" name the lists the default merges. "all" takes every op the
+// builder supports. "diffusion" takes them too, and is the policy of the
+// graphs of an image generation model: what else it decides is in
+// diffusion_lowering.h. An unknown value is "safe".
 PartitionPolicy GetPartitionPolicy() {
   const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY");
   if (value == nullptr || value[0] == '\0') {
@@ -293,6 +299,9 @@ PartitionPolicy GetPartitionPolicy() {
   }
   if (policy == "all") {
     return PartitionPolicy::kAll;
+  }
+  if (litert::nvidia::IsDiffusionPartitionPolicy(value)) {
+    return PartitionPolicy::kDiffusion;
   }
   if (policy == "gemma4") {
     return PartitionPolicy::kGemma4;
@@ -312,6 +321,8 @@ const char* PartitionPolicyName(PartitionPolicy policy) {
       return "default";
     case PartitionPolicy::kAll:
       return "all";
+    case PartitionPolicy::kDiffusion:
+      return litert::nvidia::kDiffusionPartitionPolicy;
     case PartitionPolicy::kCompute:
       return "compute";
     case PartitionPolicy::kGemma4:
@@ -584,6 +595,7 @@ bool IsPolicyAllowedOp(const litert::compiler::Op& op, PartitionPolicy policy) {
   }
   switch (policy) {
     case PartitionPolicy::kAll:
+    case PartitionPolicy::kDiffusion:
       return true;
     case PartitionPolicy::kCompute:
       return IsComputeHeavyOp(op);
@@ -825,6 +837,72 @@ std::string BuildCompilerSdkVersion() {
       // =0: materialize large low-rank fan-out BATCH_MATMULs upfront instead
       // of computing single-slice consumers lazily.
       "LITERT_NVIDIA_TENSORRT_LAZY_SLICE_FANOUT_BMM",
+      // fp16 (default), bf16, or fp32: the type of the diffusion FC products
+      // under the diffusion partition policy (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_TYPE",
+      // 0..8 (default 4): power-of-two pre/post shift around FP16 products
+      // with FP32 activations under the diffusion policy
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GEMM_SHIFT",
+      // =0 (default on): keep runtime FLOAT32 BATCH_MATMUL (QK^T, PV) in FP32
+      // instead of FP16 with the N6b shift on the second operand under
+      // diffusion + FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ATTENTION",
+      // =1 (default off): emulate per-row dynamic int8 hybrid input
+      // quantization on integer-weight FCs under diffusion + FP32 activations
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_HYBRID_INPUTS",
+      // =0 (default on): keep constant per-channel INT8 FC weights as runtime
+      // Constant(INT8) -> Dequantize instead of folding to FLOAT32 on the host
+      // under diffusion + FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT8_WEIGHTS",
+      // =0 (default on; =narrow fuses narrow private-input products only): keep
+      // static FP8 activation QUANTIZE -> DEQUANTIZE unfused instead of fusing
+      // into TensorRT Q/DQ FP8 matmul topology under diffusion + FP32/BF16
+      // activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ",
+      // =0 (default on): keep FLOAT32 CONV_2D ops in FP32 instead of lowering
+      // constant FP32 filters/biases in FP16 under diffusion + FP32/BF16
+      // activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV",
+      // =0 (default on): disable FP16 islands between FP16 convolutions under
+      // diffusion + FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_ISLANDS",
+      // Default on (schema v14) for FP16-CONV_2D subgraphs with no axis-0
+      // rank-4 float SLICE/CONCATENATION of batch > 1; =1 forces on for any
+      // CONV_2D subgraph, =0 forces off (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_NCHW_TWINS",
+      // =1 or =2: static FP8 activation QUANTIZE -> DEQUANTIZE chains that
+      // feed several direct FP8 products are fused into each of them, with
+      // one TensorRT quantize for the chain (1) or one per product (2)
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_QDQ_SHARED",
+      // =0 (default 1; =2 private quantize per product): disable per-row
+      // dynamic E4M3FN activation quantization on direct FP8 constant FCs
+      // without a static Q/DQ chain (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP8_DYNAMIC_INPUTS",
+      // =0 (default on, schema v13): keep runtime-weight rank-2 FLOAT32
+      // FULLY_CONNECTED (no bias, no fused activation) in FP32 instead of FP16
+      // with GEMM_SHIFT on the weight operand under diffusion + FP32
+      // activations + FP16_ATTENTION (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_RUNTIME_FC",
+      // native (default/unset, schema v13), core (rollback), or native32: lower
+      // matched 4-D GroupNorm cores on the [N, C, H, W] tensor via TensorRT
+      // INormalizationLayer under FP16 islands (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
+      // =0 (default on, schema v15): keep attention scores, mask add, and
+      // softmax in FP32 instead of kHALF between score and value products
+      // under diffusion + FP32 activations + FP16_ATTENTION
+      // (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_HALF_SCORES",
+      // int8 or fp8 (default off): dynamically quantize narrow private-input
+      // constant-weight FULLY_CONNECTED ops (rows <= cols) under diffusion +
+      // FP32 activations (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_NARROW_PRODUCTS",
+      // =1 (default off): fold constant blockwise INT4 FC weights on the host
+      // to FLOAT16 constants and take the FP16 product path under the
+      // diffusion policy (diffusion_lowering.h).
+      "LITERT_NVIDIA_TENSORRT_DIFFUSION_FOLD_INT4_WEIGHTS",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1394,12 +1472,11 @@ Expected<void> AppendPartitionStructure(std::string& key,
   return {};
 }
 
+// The model file the direct AOT lookup is keyed on and the weight store maps
+// (LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH, else G4MODEL); none under the
+// diffusion partition policy (diffusion_lowering.h).
 std::string TensorRtAotModelPath() {
-  const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_AOT_MODEL_PATH");
-  if (value == nullptr || value[0] == '\0') {
-    value = std::getenv("G4MODEL");
-  }
-  return value == nullptr ? std::string() : std::string(value);
+  return litert::nvidia::AotSourceModelPath();
 }
 
 Expected<std::optional<litert::nvidia::TensorRtArtifactFingerprint>>
@@ -2008,6 +2085,11 @@ struct LiteRtCompilerPluginT {
     };
     append_names("read-only-value-cache", this->read_only_value_cache_inputs);
     append_names("shared-cache-inputs", this->shared_cache_inputs);
+    // Last, and under the diffusion policy alone: the version of that
+    // policy's lowering (diffusion_lowering.h).
+    sdk_version = litert::nvidia::SdkVersionForPolicy(
+        std::move(sdk_version),
+        std::getenv(litert::nvidia::kPartitionPolicyEnv));
   }
   const LiteRtCompilerContext* ctx = nullptr;
   std::string sdk_version;
@@ -2152,6 +2234,12 @@ LiteRtStatus LiteRtCreateCompilerPlugin(
     return kLiteRtStatusErrorInvalidArgument;
   }
   LiteRtPropagateMinLoggerSeverityWithCompilerContext(compiler_context, env);
+#if !defined(_WIN32)
+  // Logs the runtime library and its version once, and refuses a runtime of
+  // another major version or older than the headers (tensorrt_runtime.h). On
+  // Windows the dispatch library reports and checks the DLL it loaded.
+  LITERT_RETURN_IF_ERROR(litert::nvidia::CheckTensorRtRuntimeVersion());
+#endif
   LITERT_ASSIGN_OR_RETURN(auto read_only_inputs,
                           ReadOnlyValueCacheInputs(compiler_context, options));
   LITERT_ASSIGN_OR_RETURN(auto shared_inputs,
@@ -2347,7 +2435,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
         ++cap_rejected_counts[op.Code()];
       }
     } else if (!supported &&
-               (policy == PartitionPolicy::kAll || policy_allowed)) {
+               (policy == PartitionPolicy::kAll ||
+                policy == PartitionPolicy::kDiffusion || policy_allowed)) {
       ++unsupported_counts[op.Code()];
       if (LogUnsupportedOps()) {
         const std::string op_summary = OpSummary(op);
@@ -2667,6 +2756,13 @@ LiteRtStatus LiteRtCompilerPluginCompile(
       LITERT_LOG(LITERT_INFO, "NVIDIA TensorRT-RTX AOT cache miss: index=%s",
                  aot_manifest_path.c_str());
       memory_profiler.Log("aot_cache_miss", soc_model);
+    } else if (litert::nvidia::DiffusionPolicyRequested()) {
+      LITERT_LOG(
+          LITERT_INFO,
+          "NVIDIA TensorRT-RTX AOT direct lookup is disabled under the "
+          "diffusion partition policy (it does not tell apart graphs that "
+          "differ only in their weights); the locator remains compatible "
+          "with LiteRT's compilation cache");
     } else {
       LITERT_LOG(
           LITERT_INFO,
@@ -2861,11 +2957,17 @@ LiteRtStatus LiteRtCompilerPluginCompile(
       trtllm_head.bf16_scales_size = engine.trtllm_head->bf16_scales.size();
       trtllm_head_ptr = &trtllm_head;
     }
+    const uint32_t bytecode_flags =
+        (litert::nvidia::DiffusionPolicyRequested() &&
+         trtllm_head_ptr == nullptr)
+            ? litert::nvidia::kTensorRtBytecodeFlagShareProcessArena
+            : 0;
     LITERT_ASSIGN_OR_RETURN(
         auto packed,
         litert::nvidia::PackTensorRtBytecode(
             function_name, engine.input_names, engine.output_names,
-            engine.engine.data(), engine.engine.size(), trtllm_head_ptr));
+            engine.engine.data(), engine.engine.size(), trtllm_head_ptr,
+            bytecode_flags));
     total_bytecode_bytes += packed.size();
     LITERT_LOG(
         LITERT_INFO,
