@@ -17,6 +17,7 @@ limitations under the License.
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "tensor/backends/xnnpack/arithmetic.h"
 #include "tensor/buffer.h"
 #include "tensor/examples/gemma3/util.h"
+#include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/gemma4/gemma4_runtime.h"
 #include "tensor/examples/ops/transformer/transformer_ops_xnnpack.h"
 #include "tensor/examples/utils/initialization.h"
@@ -50,6 +52,11 @@ constexpr absl::string_view kAutoWeightCacheFlag = ":auto";
 
 ABSL_FLAG(std::string, weights, "",
           "Path to safetensor weights file or directory.");
+ABSL_FLAG(std::optional<litert::tensor::examples::gemma4::ModelVariant>,
+          variant, std::nullopt,
+          "Model variant (e2b, e4b or 31b) whose preset config to use. By "
+          "default, the config.json next to the weights is used, or the "
+          "variant is deduced from the weights.");
 ABSL_FLAG(std::string, tokenizer, "",
           "Path to the tokenizer: a SentencePiece tokenizer.model, a Hugging "
           "Face tokenizer.json or a directory holding one of them. Defaults to "
@@ -62,6 +69,17 @@ ABSL_FLAG(bool, ignore_eos, false,
           "tokens are generated (fixed-length benchmarks).");
 ABSL_FLAG(int, num_threads, 4, "Number of threads for XNNPack.");
 ABSL_FLAG(bool, verbose, false, "Verbose logging.");
+ABSL_FLAG(float, temperature, 0.0f,
+          "Sampling temperature. 0 picks the most likely token (greedy).");
+ABSL_FLAG(int, top_k, 0,
+          "Samples among the top_k most likely tokens (0: all of them).");
+ABSL_FLAG(float, top_p, 1.0f,
+          "Samples among the most likely tokens whose cumulative probability "
+          "reaches top_p (1: all of them).");
+ABSL_FLAG(float, min_p, 0.0f,
+          "Samples tokens at least min_p times as likely as the most likely "
+          "one (0: all of them).");
+ABSL_FLAG(uint64_t, seed, 0, "Sampling seed (0: a fixed default seed).");
 ABSL_FLAG(litert::tensor::examples::TokenPrinter::Kind, print,
           litert::tensor::examples::TokenPrinter::Kind::kTokens,
           "Output mode (tokens or progress).");
@@ -172,11 +190,20 @@ absl::Status Run() {
 
   const GenerateOptions options = {
       .weights_path = absl::GetFlag(FLAGS_weights),
+      .variant = absl::GetFlag(FLAGS_variant),
       .tokenizer_path = absl::GetFlag(FLAGS_tokenizer),
       .prompt = absl::GetFlag(FLAGS_prompt),
       .max_tokens = absl::GetFlag(FLAGS_max_tokens),
       .ignore_eos = absl::GetFlag(FLAGS_ignore_eos),
       .instruction_tuned = absl::GetFlag(FLAGS_instruction_tuned),
+      .sampling =
+          {
+              .temperature = absl::GetFlag(FLAGS_temperature),
+              .top_k = absl::GetFlag(FLAGS_top_k),
+              .top_p = absl::GetFlag(FLAGS_top_p),
+              .min_p = absl::GetFlag(FLAGS_min_p),
+              .seed = absl::GetFlag(FLAGS_seed),
+          },
       .verbose = absl::GetFlag(FLAGS_verbose),
       .print = absl::GetFlag(FLAGS_print),
   };
