@@ -37,13 +37,14 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/datatypes.h"
-#include "tensor/examples/gemma3/tokenizer.h"
 #include "tensor/examples/gemma3/util.h"
 #include "tensor/examples/gemma4/gemma4_config.h"
 #include "tensor/examples/gemma4/gemma4_graph.h"
+#include "tensor/examples/gemma4/gemma4_tokenizer.h"
 #include "tensor/examples/gemma4/helpers/quantized_embedding.h"
 #include "tensor/examples/gemma4/host_kv_cache.h"
 #include "tensor/examples/utils/perfetto_session.h"
@@ -58,13 +59,16 @@ namespace litert::tensor::examples::gemma4 {
 
 inline constexpr int32_t kStartOfTurnToken = 105;
 inline constexpr int32_t kEndOfTurnToken = 106;
+// `<|tool_response>`: the model hands over to the tool it called.
+inline constexpr int32_t kToolResponseToken = 50;
 
-// Returns true if `token` ends the generation.
+// Returns true if `token` ends the generation: `<eos>`, `<turn|>` or
+// `<|tool_response>`, the `eos_token_id`s of Gemma 4's generation config.
 bool IsStopToken(int32_t token);
 
 // Wraps `raw_prompt` with the user/model turn markers when `instruction_tuned`
 // is true and the prompt doesn't already contain a turn marker.
-std::string FormatPrompt(const GemmaTokenizerSP& tokenizer,
+std::string FormatPrompt(const Gemma4Tokenizer& tokenizer,
                          absl::string_view raw_prompt, bool instruction_tuned);
 
 // Fills `mask` with a causal (and optionally sliding window) attention mask of
@@ -241,6 +245,9 @@ absl::Status UpdateKvCache(
 
 struct GenerateOptions {
   std::string weights_path;
+  // `tokenizer.model`, `tokenizer.json` or a directory holding one of them.
+  // If empty, the tokenizer next to `weights_path` (see
+  // `ResolveTokenizerPath`).
   std::string tokenizer_path;
   std::string prompt;
   // Maximum number of generated tokens, including the one predicted by the
@@ -275,8 +282,9 @@ absl::Status Generate(
   }
 
   TRACE_EVENT_BEGIN(kTensorApiCategory, "Load tokenizer");
-  LRT_TENSOR_ASSIGN_OR_RETURN(GemmaTokenizerSP tokenizer,
-                              GemmaTokenizerSP::Load(options.tokenizer_path));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const Gemma4Tokenizer tokenizer,
+      Gemma4Tokenizer::Load(options.tokenizer_path, options.weights_path));
   TRACE_EVENT_END(kTensorApiCategory);
 
   TRACE_EVENT_BEGIN(kTensorApiCategory, "Load weights");
@@ -319,7 +327,8 @@ absl::Status Generate(
 
   if (verbose) {
     ABSL_LOG(INFO) << "Input prompt: \"" << prompt << "\"";
-    ABSL_LOG(INFO) << "Tokenized to " << seq_len << " tokens";
+    ABSL_LOG(INFO) << "Tokenized to " << seq_len
+                   << " tokens: " << absl::StrJoin(input_tokens, " ");
   }
 
   LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -359,7 +368,7 @@ absl::Status Generate(
   }
 
   TokenPrinter printer(options.print, max_tokens);
-  printer.Push(tokenizer.DecodeToken(current_token));
+  printer.Push(tokenizer.TokenBytes(current_token));
   // Prefill already predicted the first generated token.
   if (max_tokens == 1) {
     printer.Flush();
@@ -420,7 +429,7 @@ absl::Status Generate(
       break;
     }
 
-    printer.Push(tokenizer.DecodeToken(current_token));
+    printer.Push(tokenizer.TokenBytes(current_token));
     tokens_generated++;
   }
   printer.Flush();
