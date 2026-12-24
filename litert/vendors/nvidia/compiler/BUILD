@@ -952,6 +952,68 @@ cc_test(
     ],
 )
 
+# The ABS ops of hat weights (linear interpolation between the entries of a
+# table) that the default partition policy takes into the engine: a predicate
+# over the graph, without TensorRT.
+cc_library(
+    name = "hat_weights",
+    hdrs = ["hat_weights.h"],
+    deps = [
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "hat_weights_test",
+    srcs = ["hat_weights_test.cc"],
+    deps = [
+        ":hat_weights",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The patch embedding of a vision transformer (a CONV_2D over non-overlapping
+# patches of a graph input) that the default partition policy takes into the
+# engine: a predicate over the graph, without TensorRT.
+cc_library(
+    name = "patch_embedding",
+    hdrs = ["patch_embedding.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/cc/internal:litert_tfl_types",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "patch_embedding_test",
+    srcs = ["patch_embedding_test.cc"],
+    deps = [
+        ":patch_embedding",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "qsa_position_preamble",
     hdrs = ["qsa_position_preamble.h"],
@@ -978,6 +1040,34 @@ cc_test(
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
+    ],
+)
+
+cc_library(
+    name = "vision_pooling_ops",
+    hdrs = ["vision_pooling_ops.h"],
+    deps = [
+        ":qsa_position_preamble",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+    ],
+)
+
+cc_test(
+    name = "vision_pooling_ops_test",
+    srcs = ["vision_pooling_ops_test.cc"],
+    deps = [
+        ":quant_attention_test_graph",
+        ":vision_pooling_ops",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -2424,6 +2514,7 @@ cc_test(
     }),
     deps = [
         ":moe_plugin",
+        ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
         ":weight_holder_calibration",
         ":weight_store_builder",
@@ -2518,6 +2609,7 @@ cc_test(
     }),
     deps = [
         ":moe_plugin",
+        ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
         ":weight_holder_calibration",
         ":weight_store_builder",
@@ -2661,7 +2753,9 @@ litert_dynamic_lib(
         ":cache_extension",
         ":decomposition_source",
         ":diffusion_lowering",
+        ":hat_weights",
         ":partition_filter",
+        ":patch_embedding",
         ":product_groups",
         ":qsa_position_preamble",
         ":region_source",
@@ -2669,6 +2763,7 @@ litert_dynamic_lib(
         ":state_readers",
         ":tensorrt_graph_builder",
         ":tracked_ops_log",
+        ":vision_pooling_ops",
         ":weight_holder_calibration",
         ":weight_store_builder",
         "@com_google_absl//absl/container:flat_hash_map",

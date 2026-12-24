@@ -656,6 +656,73 @@ TEST_F(CompilerAotTest, TheHelperAwareCompileSwitchWithholdsTheEntryPoint) {
   EXPECT_NE(query()->compiler_plugin_compile_v2, nullptr);
 }
 
+// The patch embedding of a vision transformer (patch_embedding.h), a CONV_2D
+// over non-overlapping patches of a graph input, joins the ops behind it in
+// one island. Any other CONV_2D stays on the CPU, as all of them do under the
+// named lists.
+TEST_F(CompilerAotTest, DefaultPolicyTakesThePatchEmbeddingConvolution) {
+  using litert::nvidia::quant_test::Graph;
+  constexpr auto f32 = kLiteRtElementTypeFloat32;
+  constexpr int kSide = 64;
+  constexpr int kKernel = 8;
+  constexpr int kChannels = 128;
+  // image [1, 64, 64, 3] -> CONV_2D of 8 x 8 windows `stride` apart -> eight
+  // EXPs (an island on their own).
+  const auto build = [&](Graph& graph, int stride) {
+    const int out_side = (kSide - kKernel) / stride + 1;
+    auto& image = graph.Input("image", f32, {1, kSide, kSide, 3});
+    auto& filter =
+        graph.Zeros("filter", f32, {kChannels, kKernel, kKernel, 3},
+                    kChannels * kKernel * kKernel * 3 * sizeof(float));
+    auto& bias =
+        graph.Zeros("bias", f32, {kChannels}, kChannels * sizeof(float));
+    auto* value =
+        &graph.Tensor("patches", f32, {1, out_side, out_side, kChannels});
+    auto& conv =
+        graph.Op(kLiteRtOpCodeTflConv2d, {&image, &filter, &bias}, {value});
+    tflite::Conv2DOptionsT conv_options;
+    conv_options.padding = tflite::Padding_VALID;
+    conv_options.stride_h = stride;
+    conv_options.stride_w = stride;
+    conv_options.dilation_h_factor = 1;
+    conv_options.dilation_w_factor = 1;
+    conv_options.fused_activation_function =
+        tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion conv_holder;
+    conv_holder.Set(std::move(conv_options));
+    litert::internal::SetTflOptions(conv, std::move(conv_holder));
+    for (int i = 0; i < 8; ++i) {
+      auto& next = graph.Tensor("exp", f32, {1, out_side, out_side, kChannels});
+      auto& exp = graph.Op(kLiteRtOpCodeTflExp, {value}, {&next});
+      tflite::BuiltinOptionsUnion exp_holder;
+      exp_holder.Set(tflite::ExpOptionsT{});
+      litert::internal::SetTflOptions(exp, std::move(exp_holder));
+      value = &next;
+    }
+    graph.Output(*value);
+  };
+  {
+    Graph graph;
+    build(graph, /*stride=*/kKernel);
+    // The CONV_2D and the eight EXPs.
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 9);
+    EXPECT_EQ(SelectedOps(graph.Get(), "all"), 9);
+    // Not under the named lists, nor when told to leave it on the CPU.
+    EXPECT_EQ(SelectedOps(graph.Get(), "qwen3_5"), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "gemma4"), 0);
+    const ScopedTestEnv disable_conv("LITERT_NVIDIA_TENSORRT_DISABLE_OPS",
+                                     "conv_2d");
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+  }
+  {
+    // Overlapping windows: not a patch embedding.
+    Graph graph;
+    build(graph, /*stride=*/kKernel / 2);
+    EXPECT_EQ(SelectedOps(graph.Get(), /*policy=*/nullptr), 8);
+    EXPECT_EQ(SelectedOps(graph.Get(), "all"), 9);
+  }
+}
+
 TEST_F(CompilerAotTest, DefaultPolicyTakesTheValidatedLlmOps) {
   LiteRtModelT model;
   auto& graph = AddExpChain(model);
@@ -667,7 +734,7 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesTheValidatedLlmOps) {
 }
 
 // SIGN, ABS and SQRT only as Qwen 4's PLE gate: the Gemma 4 vision encoders'
-// SIGN ops stay on the CPU.
+// integer SIGN ops are covered separately below.
 TEST_F(CompilerAotTest, DefaultPolicyTakesSignOnlyInThePleGate) {
   LiteRtModelT gate_model;
   EXPECT_EQ(SelectedOps(AddSignedRootGate(gate_model, /*lone_sign=*/false),
@@ -679,10 +746,178 @@ TEST_F(CompilerAotTest, DefaultPolicyTakesSignOnlyInThePleGate) {
             8);  // the EXPs, not the SIGN
 }
 
+// The ABS of a hat weight (hat_weights.h) joins the ops around it in one
+// island: on the CPU it cuts the two ops between the weights of two axes off
+// from the rest, an island too small to keep. Any other ABS stays on the CPU.
+TEST_F(CompilerAotTest, DefaultPolicyTakesAbsInHatWeights) {
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto none = [] { return tflite::BuiltinOptionsUnion(); };
+  // Eight EXPs in a row from `value`: an island by size.
+  const auto exps = [&](LiteRtSubgraphT& graph, LiteRtTensorT* value) {
+    for (int i = 0; i < 8; ++i) {
+      tflite::BuiltinOptionsUnion exp;
+      exp.Set(tflite::ExpOptionsT{});
+      value = AddOp(graph, kLiteRtOpCodeTflExp, {value}, std::move(exp));
+    }
+    return value;
+  };
+  // A constant of `dims`, of the bytes at `data`.
+  const auto constant = [&](LiteRtSubgraphT& graph, std::vector<int32_t> dims,
+                            const float* data, size_t bytes) {
+    auto& tensor = graph.EmplaceTensor();
+    tensor.SetType(MakeRankedTensorType(f32, std::move(dims)));
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(
+                              reinterpret_cast<const uint8_t*>(data), bytes));
+    return &tensor;
+  };
+
+  LiteRtModelT model;
+  auto& graph = model.EmplaceSubgraph();
+  auto* x = &graph.EmplaceTensor();
+  x->SetType(MakeRankedTensorType(f32, {128, 128}));
+  graph.Inputs().push_back(x);
+  static const float kGrid[128] = {};
+  static const float kOne[] = {1.0f};
+  auto* grid = constant(graph, {1, 128}, kGrid, sizeof(kGrid));
+  auto* one = constant(graph, {1}, kOne, sizeof(kOne));
+  const auto sub = [&](LiteRtTensorT* lhs, LiteRtTensorT* rhs, bool relu) {
+    tflite::SubOptionsT sub_options;
+    sub_options.fused_activation_function =
+        relu ? tflite::ActivationFunctionType_RELU
+             : tflite::ActivationFunctionType_NONE;
+    tflite::BuiltinOptionsUnion options;
+    options.Set(std::move(sub_options));
+    return AddOp(graph, kLiteRtOpCodeTflSub, {lhs, rhs}, std::move(options));
+  };
+  // The hat weights of one axis: relu(one - abs(sources - grid)).
+  const auto hat = [&](LiteRtTensorT* sources) {
+    auto* distance = sub(sources, grid, /*relu=*/false);
+    auto* magnitude = AddOp(graph, kLiteRtOpCodeTflAbs, {distance}, none());
+    return sub(one, magnitude, /*relu=*/true);
+  };
+  auto* sources = exps(graph, x);
+  auto* weight_h = hat(sources);
+  auto* weight_w = hat(sources);
+  tflite::BuiltinOptionsUnion mul;
+  mul.Set(tflite::MulOptionsT{});
+  auto* weights =
+      AddOp(graph, kLiteRtOpCodeTflMul, {weight_h, weight_w}, std::move(mul));
+  graph.Outputs().push_back(exps(graph, weights));
+  // 8 EXPs, 3 ops for each axis, the MUL and 8 EXPs in one island. Without
+  // the two ABS ops 19 are left: the hat of the first axis and the difference
+  // of the second are an island of two between them, which is dropped.
+  EXPECT_EQ(SelectedOps(graph, /*policy=*/nullptr), 23);
+  EXPECT_EQ(SelectedOps(graph, "qwen3_5"), 23);
+  EXPECT_EQ(SelectedOps(graph, "gemma4"), 0);
+  EXPECT_EQ(SelectedOps(graph, "safe"), 0);
+  {
+    ScopedTestEnv disable_abs("LITERT_NVIDIA_TENSORRT_DISABLE_OPS", "abs");
+    EXPECT_EQ(SelectedOps(graph, /*policy=*/nullptr), 19);
+  }
+
+  // An ABS that is no part of a hat weight: the EXPs on its two sides.
+  LiteRtModelT lone_model;
+  auto& lone = lone_model.EmplaceSubgraph();
+  auto* y = &lone.EmplaceTensor();
+  y->SetType(MakeRankedTensorType(f32, {128, 128}));
+  lone.Inputs().push_back(y);
+  auto* magnitude = AddOp(lone, kLiteRtOpCodeTflAbs, {exps(lone, y)}, none());
+  lone.Outputs().push_back(exps(lone, magnitude));
+  EXPECT_EQ(SelectedOps(lone, /*policy=*/nullptr), 16);
+}
+
+// A patch-position signature with a feature output large enough to clear
+// the small-island filter. Return the ops listed even without the vision gate.
+std::unordered_set<LiteRtOp> AddVisionPooler(
+    litert::nvidia::quant_test::Graph& graph, const char* images_name,
+    const char* positions_name) {
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const auto i32 = kLiteRtElementTypeInt32;
+  const auto b = kLiteRtElementTypeBool;
+  auto& images = graph.Input(images_name, f32, {1, 128, 32});
+  auto& xy = graph.Input(positions_name, i32, {1, 128, 2});
+  auto& signs = graph.Tensor("signs", i32, {1, 128, 2});
+  graph.Op(kLiteRtOpCodeTflSign, {&xy}, {&signs});
+  auto& negative = graph.Tensor("negative", b, {1, 128, 2});
+  auto& compare =
+      graph.Op(kLiteRtOpCodeTflEqual,
+               {&signs, &graph.Constant("minus_one", {-1})}, {&negative});
+  auto& chosen = graph.Tensor("chosen", i32, {1, 128, 2});
+  graph.Op(kLiteRtOpCodeTflSelect, {&negative, &signs, &xy}, {&chosen});
+  auto& padded = graph.Tensor("padded", b, {1, 128, 2});
+  auto& equal = graph.Op(kLiteRtOpCodeTflEqual,
+                         {&chosen, &graph.Constant("pad", {-1})}, {&padded});
+  auto& valid = graph.Tensor("valid", b, {1, 128, 2});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&padded}, {&valid});
+  auto& any = graph.Tensor("any", b, {1, 128, 1});
+  auto& reduce = graph.Op(kLiteRtOpCodeTflReduceAny,
+                          {&valid, &graph.Constant("axis", {-1})}, {&any});
+  tflite::ReducerOptionsT reducer;
+  reducer.keep_dims = true;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(reducer));
+  litert::internal::SetTflOptions(reduce, std::move(options));
+  auto& padding = graph.Tensor("padding", b, {1, 128, 1});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&any}, {&padding});
+  auto& mask = graph.Tensor("mask", b, {1, 128, 1});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&padding}, {&mask});
+  auto& features = graph.Tensor("features", f32, {1, 128, 32});
+  auto& select =
+      graph.Op(kLiteRtOpCodeTflSelectV2,
+               {&mask, &images, &graph.Zeros("zero", f32, {}, 4)}, {&features});
+  graph.Output(features);
+  graph.Output(mask);
+  return {&compare, &equal, &select};
+}
+
+TEST_F(CompilerAotTest, DefaultPolicyTakesTheVisionPoolerInOneIsland) {
+  ScopedTestEnv policy("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY", nullptr);
+  litert::nvidia::quant_test::Graph graph;
+  AddVisionPooler(graph, "vision_8_images", "vision_8_positions_xy");
+  LiteRtOpListT selected;
+  ASSERT_EQ(api_->compiler_plugin_partition(plugin_, /*soc_model=*/nullptr,
+                                            &graph.Get(), &selected),
+            kLiteRtStatusOk);
+  const auto entries = selected.Values();
+  const auto ops = graph.Get().Ops();
+  ASSERT_EQ(entries.size(), ops.size());
+  ASSERT_FALSE(entries.empty());
+  for (size_t i = 0; i < ops.size(); ++i) {
+    EXPECT_EQ(entries[i].first, ops[i]) << i;
+    EXPECT_EQ(entries[i].second, entries.front().second) << i;
+  }
+}
+
+TEST_F(CompilerAotTest, VisionPoolerRequiresTheSignatureAndDefaultPolicy) {
+  // Inspect the policy itself: do not let a tiny island hide an extra op.
+  ScopedTestEnv filter("LITERT_NVIDIA_TENSORRT_FILTER_SMALL_PARTITIONS", "0");
+  litert::nvidia::quant_test::Graph other;
+  const auto ordinary = AddVisionPooler(other, "x", "ids");
+  EXPECT_EQ(SelectedOpSet(other.Get(), nullptr), ordinary);
+
+  litert::nvidia::quant_test::Graph vision;
+  const auto listed = AddVisionPooler(vision, "images", "positions_xy");
+  EXPECT_EQ(SelectedOpSet(vision.Get(), "gemma4"), listed);
+  EXPECT_EQ(SelectedOpSet(vision.Get(), "qwen3_5"), listed);
+  {
+    ScopedTestEnv disable("LITERT_NVIDIA_TENSORRT_DISABLE_OPS",
+                          "logical_not,reduce_any,select,sign");
+    EXPECT_EQ(SelectedOpSet(vision.Get(), nullptr), listed);
+  }
+  {
+    ScopedTestEnv enable("LITERT_NVIDIA_TENSORRT_ENABLE_OPS", "select_v2");
+    const std::unordered_set<LiteRtOp> only_select = {
+        vision.Get().Ops().back()};
+    EXPECT_EQ(SelectedOpSet(vision.Get(), nullptr), only_select);
+  }
+  vision.Input("vit_positions", kLiteRtElementTypeInt32, {1, 128});
+  EXPECT_EQ(SelectedOpSet(vision.Get(), nullptr), listed);
+}
+
 // The position preamble of a graph with QSA composites runs in the engine:
 // the table lookup and the SELECT and SIGN of its integer arithmetic join the
-// ops around them in one island. In any other graph the same ops stay on the
-// CPU, as GATHER, SELECT and SIGN ops do for every other model.
+// ops around them in one island.
 TEST_F(CompilerAotTest, DefaultPolicyTakesThePositionPreambleOfQsaGraphs) {
   using litert::nvidia::quant_test::Graph;
   for (const char* composite :

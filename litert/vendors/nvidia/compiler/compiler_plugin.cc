@@ -62,7 +62,9 @@
 #include "litert/vendors/nvidia/compiler/cache_extension.h"
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/hat_weights.h"
 #include "litert/vendors/nvidia/compiler/partition_filter.h"
+#include "litert/vendors/nvidia/compiler/patch_embedding.h"
 #include "litert/vendors/nvidia/compiler/product_groups.h"
 #include "litert/vendors/nvidia/compiler/qsa_position_preamble.h"
 #include "litert/vendors/nvidia/compiler/region_source.h"
@@ -70,6 +72,7 @@
 #include "litert/vendors/nvidia/compiler/state_readers.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
 #include "litert/vendors/nvidia/compiler/tracked_ops_log.h"
+#include "litert/vendors/nvidia/compiler/vision_pooling_ops.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/cuda_vmm.h"
@@ -101,7 +104,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 93;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 96;
 
 enum class PartitionPolicy {
   kDefault,
@@ -503,7 +506,9 @@ bool IsSignedRootOp(const litert::compiler::Op& op) {
 // and the elementwise ops of their gates and decays. No Gemma 4 export has
 // those elementwise ops outside the decompositions of the composites the
 // plugin lowers (odml.cache_update's GREATER), so its islands stay the same.
-// Qwen 4 adds the SIGN, ABS and SQRT of its PLE gate, there only.
+// Qwen 4 adds the SIGN, ABS and SQRT of its PLE gate, there only. The ABS of
+// a hat weight (hat_weights.h) is taken too: left on the CPU, it splits the
+// graph that interpolates a table around it.
 bool IsValidatedLlmTensorRtOp(const litert::compiler::Op& op) {
   switch (op.Code()) {
     case kLiteRtOpCodeTflExp:
@@ -512,9 +517,10 @@ bool IsValidatedLlmTensorRtOp(const litert::compiler::Op& op) {
     case kLiteRtOpCodeTflLogistic:
       return true;
     case kLiteRtOpCodeTflSign:
-    case kLiteRtOpCodeTflAbs:
     case kLiteRtOpCodeTflSqrt:
       return IsSignedRootOp(op);
+    case kLiteRtOpCodeTflAbs:
+      return IsSignedRootOp(op) || litert::nvidia::IsHatWeightAbs(op);
     default:
       return IsValidatedGemma4TensorRtOp(op);
   }
@@ -607,6 +613,11 @@ bool IsPolicyAllowedOp(const litert::compiler::Op& op, PartitionPolicy policy) {
     case PartitionPolicy::kGemma4:
       return IsValidatedGemma4TensorRtOp(op);
     case PartitionPolicy::kDefault:
+      // The validated LLM ops, and the patch embedding of a vision
+      // transformer (patch_embedding.h): alone on the CPU it is one more
+      // boundary in front of the engine. No other CONV_2D is taken.
+      return IsValidatedLlmTensorRtOp(op) ||
+             litert::nvidia::IsPatchEmbeddingConv2d(op);
     case PartitionPolicy::kQwen35:
       return IsValidatedLlmTensorRtOp(op);
     case PartitionPolicy::kSafe:
@@ -2547,6 +2558,22 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
       policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet()
           ? litert::nvidia::ArgMaxHeadOps(graph)
           : std::unordered_set<LiteRtOp>();
+  // The patch-position arithmetic of a vision encoder (vision_pooling_ops.h):
+  // the SELECT and SIGN of its integer divisions and the LOGICAL_NOT and
+  // REDUCE_ANY of its padding and pooled-token masks run in the engine, so a
+  // signature is one partition instead of engines split around a dozen ops
+  // on the CPU. No other graph's ops are taken.
+  const std::unordered_set<LiteRtOp> vision_pooling =
+      policy == PartitionPolicy::kDefault && !EnvEnableOpListIsSet()
+          ? litert::nvidia::VisionPoolingOps(graph)
+          : std::unordered_set<LiteRtOp>();
+  if (!vision_pooling.empty()) {
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX vision pooling (%s): the default policy "
+               "takes %zu SELECT, SIGN, LOGICAL_NOT and REDUCE_ANY ops of "
+               "the patch positions",
+               std::string(graph.Name()).c_str(), vision_pooling.size());
+  }
   int position_preamble_op_count = 0;
   int argmax_head_op_count = 0;
   std::vector<TrackedOpFate> tracked_ops;
@@ -2557,8 +2584,9 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                         l2_clip_graph_op(op) || cache_extension_graph_op(op);
     const bool in_position_preamble = position_preamble.count(op.Get()) != 0;
     const bool in_argmax_head = argmax_heads.count(op.Get()) != 0;
+    const bool in_vision_pooling = vision_pooling.count(op.Get()) != 0;
     const bool policy_allowed =
-        listed || in_position_preamble || in_argmax_head;
+        listed || in_position_preamble || in_argmax_head || in_vision_pooling;
     const bool env_disabled = IsEnvDisabledOp(op);
     if (const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(op);
         tracked.kind != nullptr) {

@@ -48,6 +48,7 @@
 #include "litert/core/model/model.h"
 #include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
@@ -5273,6 +5274,329 @@ TEST(TensorRtGraphBuilderTest, BatchMatmulBroadcastsALowerRankOperand) {
   EXPECT_EQ(cudaFree(d_lhs), cudaSuccess);
 }
 
+namespace {
+
+using litert::nvidia::quant_test::Graph;
+
+// Run a single-input, single-output engine. Refit only the weights that the
+// optimizer kept, as dispatch does. BOOL tensors use one byte per element.
+template <typename Input, typename Output>
+void CheckPoolerEngine(const litert::nvidia::TensorRtBuildResult& built,
+                       const std::vector<Input>& input,
+                       nvinfer1::DataType output_type,
+                       const std::vector<int32_t>& output_shape,
+                       const std::vector<Output>& expected) {
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  std::unique_ptr<nvinfer1::ICudaEngine> engine(
+      runtime->deserializeCudaEngine(built.engine.data(), built.engine.size()));
+  ASSERT_NE(engine, nullptr);
+  if (!built.refit_weights.empty()) {
+    std::unique_ptr<nvinfer1::IRefitter> refitter(
+        nvinfer1::createInferRefitter(*engine, logger));
+    ASSERT_NE(refitter, nullptr);
+    const int count = refitter->getAllWeights(0, nullptr);
+    ASSERT_GE(count, 0);
+    std::vector<const char*> names(count);
+    ASSERT_EQ(refitter->getAllWeights(count, names.data()), count);
+    for (const auto& weight : built.refit_weights) {
+      if (std::find(names.begin(), names.end(), weight.name) == names.end()) {
+        continue;
+      }
+      ASSERT_TRUE(refitter->setNamedWeights(
+          weight.name.c_str(),
+          nvinfer1::Weights{static_cast<nvinfer1::DataType>(weight.data_type),
+                            weight.data.data(),
+                            static_cast<int64_t>(weight.count)}))
+          << weight.name;
+    }
+    ASSERT_TRUE(refitter->refitCudaEngine());
+  }
+  ASSERT_EQ(built.input_names.size(), 1);
+  ASSERT_EQ(built.output_names.size(), 1);
+  const char* output = built.output_names[0].c_str();
+  ASSERT_EQ(engine->getTensorDataType(output), output_type);
+  const auto dims = engine->getTensorShape(output);
+  ASSERT_EQ(dims.nbDims, output_shape.size());
+  ASSERT_TRUE(std::equal(output_shape.begin(), output_shape.end(), dims.d));
+  std::unique_ptr<nvinfer1::IExecutionContext> context(
+      engine->createExecutionContext());
+  ASSERT_NE(context, nullptr);
+  void* in = nullptr;
+  void* out = nullptr;
+  const size_t in_bytes = input.size() * sizeof(Input);
+  const size_t out_bytes = expected.size() * sizeof(Output);
+  ASSERT_EQ(cudaMalloc(&in, in_bytes), cudaSuccess);
+  std::unique_ptr<void, decltype(&cudaFree)> free_in(in, cudaFree);
+  ASSERT_EQ(cudaMalloc(&out, out_bytes), cudaSuccess);
+  std::unique_ptr<void, decltype(&cudaFree)> free_out(out, cudaFree);
+  ASSERT_EQ(cudaMemcpy(in, input.data(), in_bytes, cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_TRUE(context->setTensorAddress(built.input_names[0].c_str(), in));
+  ASSERT_TRUE(context->setTensorAddress(output, out));
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  EXPECT_TRUE(context->enqueueV3(stream));
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  std::vector<Output> actual(expected.size());
+  ASSERT_EQ(cudaMemcpy(actual.data(), out, out_bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(actual, expected);
+}
+
+// Unlike a table lookup, the pooler scales the one-hot by the reciprocal of
+// the pooling area. Its depth varies with the number of patches.
+LiteRtTensorT& PoolerWeights(Graph& graph, int32_t depth) {
+  const auto f32 = kLiteRtElementTypeFloat32;
+  const int32_t patches = 4 * depth;
+  auto& ids = graph.Input("ids", kLiteRtElementTypeInt32, {1, patches});
+  auto& classes = graph.Constant("depth", {depth});
+  classes.SetType(MakeRankedTensorType(kLiteRtElementTypeInt32, {}));
+  const auto scalar = [&](const char* name,
+                          const float* data) -> LiteRtTensorT& {
+    auto& tensor = graph.Tensor(name, f32, {});
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(), litert::BufferRef<uint8_t>(data, sizeof(float)));
+    return tensor;
+  };
+  static constexpr float kOn = 1.0f;
+  static constexpr float kScale = 0.25f;
+  auto& one_hot = graph.Tensor("one_hot", f32, {1, patches, depth});
+  auto& encode = graph.Op(kLiteRtOpCodeTflOneHot,
+                          {&ids, &classes, &scalar("on", &kOn),
+                           &graph.Zeros("off", f32, {}, sizeof(float))},
+                          {&one_hot});
+  tflite::OneHotOptionsT one_hot_options;
+  one_hot_options.axis = -1;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(one_hot_options));
+  litert::internal::SetTflOptions(encode, std::move(options));
+  auto& weights = graph.Tensor("weights", f32, {1, patches, depth});
+  auto& mul = graph.Op(kLiteRtOpCodeTflMul,
+                       {&one_hot, &scalar("scale", &kScale)}, {&weights});
+  tflite::BuiltinOptionsUnion mul_options;
+  mul_options.Set(tflite::MulOptionsT{});
+  litert::internal::SetTflOptions(mul, std::move(mul_options));
+  return weights;
+}
+
+TEST(TensorRtGraphBuilderTest, PoolerOneHotDepthStaysInTheStrippedPlan) {
+  ScopedTestEnv shared("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
+  Graph graph;
+  graph.Output(PoolerWeights(graph, 2));
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->is_stripped_plan);
+  ASSERT_FALSE(built->refit_weights.empty());
+  for (const auto& weight : built->refit_weights) {
+    EXPECT_EQ(weight.name.find("one_hot_depth"), std::string::npos)
+        << weight.name;
+  }
+  CheckPoolerEngine<int32_t, float>(*built, {0, 1, 1, 0, 0, 1, 0, 1},
+                                    nvinfer1::DataType::kFLOAT, {1, 8, 2},
+                                    {0.25f, 0, 0, 0.25f, 0, 0.25f, 0.25f, 0,
+                                     0.25f, 0, 0, 0.25f, 0.25f, 0, 0, 0.25f});
+
+  // The dispatch residency key includes every refit constant. Changing only
+  // the patch budget must leave that list unchanged.
+  Graph larger;
+  larger.Output(PoolerWeights(larger, 4));
+  auto other = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &larger.Get()));
+  ASSERT_TRUE(other.HasValue()) << other.Error().Message();
+  ASSERT_EQ(other->refit_weights.size(), built->refit_weights.size());
+  for (size_t i = 0; i < built->refit_weights.size(); ++i) {
+    const auto& a = built->refit_weights[i];
+    const auto& b = other->refit_weights[i];
+    SCOPED_TRACE(a.name);
+    EXPECT_EQ(b.name, a.name);
+    EXPECT_EQ(b.data_type, a.data_type);
+    EXPECT_EQ(b.count, a.count);
+    EXPECT_EQ(b.data, a.data);
+  }
+}
+
+TEST(TensorRtGraphBuilderTest, CumsumAxisStaysInTheStrippedPlan) {
+  ScopedTestEnv shared("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
+  Graph graph;
+  auto& input = graph.Input("input", kLiteRtElementTypeFloat32, {2, 3});
+  auto& output = graph.Tensor("output", kLiteRtElementTypeFloat32, {2, 3});
+  auto& op = graph.Op(kLiteRtOpCodeTflCumsum,
+                      {&input, &graph.Constant("axis", {-1})}, {&output});
+  tflite::BuiltinOptionsUnion options;
+  options.Set(tflite::CumsumOptionsT{});
+  litert::internal::SetTflOptions(op, std::move(options));
+  graph.Output(output);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->is_stripped_plan);
+  EXPECT_TRUE(built->refit_weights.empty());
+  CheckPoolerEngine<float, float>(*built, {1, 2, 3, 4, 5, 6},
+                                  nvinfer1::DataType::kFLOAT, {2, 3},
+                                  {1, 3, 6, 4, 9, 15});
+}
+
+LiteRtOpT& PoolerReduceAny(Graph& graph, LiteRtTensorT& input,
+                           std::vector<int32_t> axes, bool keep_dims,
+                           LiteRtTensorT& output) {
+  auto& op =
+      graph.Op(kLiteRtOpCodeTflReduceAny,
+               {&input, &graph.Constant("axes", std::move(axes))}, {&output});
+  tflite::ReducerOptionsT reducer;
+  reducer.keep_dims = keep_dims;
+  tflite::BuiltinOptionsUnion options;
+  options.Set(std::move(reducer));
+  litert::internal::SetTflOptions(op, std::move(options));
+  return op;
+}
+
+TEST(TensorRtGraphBuilderTest, PoolerSignPreservesInt32) {
+  Graph graph;
+  auto& input = graph.Input("positions", kLiteRtElementTypeInt32, {1, 6});
+  auto& output = graph.Tensor("signs", kLiteRtElementTypeInt32, {1, 6});
+  graph.Op(kLiteRtOpCodeTflSign, {&input}, {&output});
+  graph.Output(output);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  CheckPoolerEngine<int32_t, int32_t>(
+      *built,
+      {std::numeric_limits<int32_t>::min(), -1, 0, 1, 7,
+       std::numeric_limits<int32_t>::max()},
+      nvinfer1::DataType::kINT32, {1, 6}, {-1, -1, 0, 1, 1, 1});
+}
+
+TEST(TensorRtGraphBuilderTest, LogicalNotInvertsBoolValues) {
+  Graph graph;
+  auto& input = graph.Input("input", kLiteRtElementTypeBool, {2, 3});
+  auto& output = graph.Tensor("output", kLiteRtElementTypeBool, {2, 3});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&input}, {&output});
+  graph.Output(output);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  CheckPoolerEngine<uint8_t, uint8_t>(*built, {0, 1, 1, 1, 0, 0},
+                                      nvinfer1::DataType::kBOOL, {2, 3},
+                                      {1, 0, 0, 0, 1, 1});
+}
+
+TEST(TensorRtGraphBuilderTest, ReduceAnyPreservesRequestedAxesAndShape) {
+  const std::vector<uint8_t> flags = {0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0};
+  struct Case {
+    std::vector<int32_t> axes;
+    std::vector<int32_t> reduced;
+    std::vector<int32_t> kept;
+    std::vector<uint8_t> expected;
+  };
+  const Case cases[] = {
+      {{-1}, {2, 3}, {2, 3, 1}, {0, 1, 0, 1, 1, 0}},
+      {{1}, {2, 2}, {2, 1, 2}, {0, 1, 1, 1}},
+      {{0, 2}, {3}, {1, 3, 1}, {1, 1, 0}},
+      {{-2, 1}, {2, 2}, {2, 1, 2}, {0, 1, 1, 1}},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(testing::PrintToString(test.axes));
+    for (bool keep_dims : {false, true}) {
+      SCOPED_TRACE(keep_dims);
+      Graph graph;
+      const auto& shape = keep_dims ? test.kept : test.reduced;
+      auto& input = graph.Input("input", kLiteRtElementTypeBool, {2, 3, 2});
+      auto& output = graph.Tensor("output", kLiteRtElementTypeBool, shape);
+      PoolerReduceAny(graph, input, test.axes, keep_dims, output);
+      graph.Output(output);
+
+      auto built = litert::nvidia::BuildTensorRtEngine(
+          litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+      ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+      CheckPoolerEngine(*built, flags, nvinfer1::DataType::kBOOL, shape,
+                        test.expected);
+    }
+  }
+}
+
+TEST(TensorRtGraphBuilderTest, LogicalNotAndReduceAnyDeclineUnsupportedInputs) {
+  Graph graph;
+  const auto b = kLiteRtElementTypeBool;
+  auto& input = graph.Input("input", b, {2, 3});
+  auto& scalar = graph.Input("scalar", b, {});
+  auto& constant = graph.Zeros("constant", b, {2, 3}, 6);
+  auto& ints = graph.Input("ints", kLiteRtElementTypeInt32, {2, 3});
+  const auto supported = [](LiteRtOpT& op) {
+    return litert::nvidia::IsTensorRtOpSupported(
+        litert::compiler::Op(LrtGetCompilerContext(), &op));
+  };
+  const auto invert = [&](LiteRtTensorT& operand) {
+    return supported(graph.Op(kLiteRtOpCodeTflLogicalNot, {&operand},
+                              {&graph.Tensor("not", b, {2, 3})}));
+  };
+  const auto any = [&](LiteRtTensorT& operand, std::vector<int32_t> axes,
+                       std::vector<int32_t> shape) {
+    return supported(PoolerReduceAny(graph, operand, std::move(axes),
+                                     /*keep_dims=*/false,
+                                     graph.Tensor("any", b, std::move(shape))));
+  };
+  EXPECT_TRUE(invert(input));
+  EXPECT_TRUE(any(input, {1}, {2}));
+  EXPECT_FALSE(invert(scalar));
+  EXPECT_FALSE(invert(constant));
+  EXPECT_FALSE(invert(ints));
+  EXPECT_FALSE(any(scalar, {0}, {}));
+  EXPECT_FALSE(any(constant, {1}, {2}));
+  EXPECT_FALSE(any(ints, {1}, {2}));
+  EXPECT_FALSE(any(input, {}, {2, 3}));
+  EXPECT_FALSE(any(input, {2}, {2}));
+  EXPECT_FALSE(any(input, {-3}, {2}));
+  EXPECT_FALSE(any(input, {0, 1}, {}));
+  // A result of a higher rank than the operand, up to the highest rank that a
+  // LiteRT layout holds.
+  EXPECT_FALSE(any(input, {1}, {1, 1, 2}));
+  EXPECT_FALSE(any(input, {1}, {1, 1, 1, 1, 1, 1, 1, 2}));
+
+  ScopedTestEnv diffusion("LITERT_NVIDIA_TENSORRT_PARTITION_POLICY",
+                          "diffusion");
+  EXPECT_FALSE(invert(input));
+  EXPECT_FALSE(any(input, {1}, {2}));
+}
+
+TEST(TensorRtGraphBuilderTest, StrippedPoolerReturnsTheOccupiedTokenMask) {
+  ScopedTestEnv shared("LITERT_NVIDIA_TENSORRT_SHARED_WEIGHTS", "1");
+  Graph graph;
+  auto& weights = PoolerWeights(graph, 4);
+  auto& zero =
+      graph.Zeros("zero", kLiteRtElementTypeFloat32, {}, sizeof(float));
+  const auto b = kLiteRtElementTypeBool;
+  auto& empty = graph.Tensor("empty", b, {1, 16, 4});
+  graph.Op(kLiteRtOpCodeTflEqual, {&weights, &zero}, {&empty});
+  auto& occupied = graph.Tensor("occupied", b, {1, 16, 4});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&empty}, {&occupied});
+  auto& any = graph.Tensor("any", b, {1, 4});
+  PoolerReduceAny(graph, occupied, {1}, /*keep_dims=*/false, any);
+  auto& padding = graph.Tensor("padding", b, {1, 4});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&any}, {&padding});
+  auto& mask = graph.Tensor("mask", b, {1, 4});
+  graph.Op(kLiteRtOpCodeTflLogicalNot, {&padding}, {&mask});
+  graph.Output(mask);
+
+  auto built = litert::nvidia::BuildTensorRtEngine(
+      litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+  ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+  EXPECT_TRUE(built->is_stripped_plan);
+  // Padded coordinates were clamped to zero. No patch maps to 1 or 3.
+  CheckPoolerEngine<int32_t, uint8_t>(
+      *built, {0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0},
+      nvinfer1::DataType::kBOOL, {1, 4}, {1, 0, 1, 0});
+}
+
+}  // namespace
+
 TEST(TensorRtGraphBuilderTest, OneHotTableLookupGathersRows) {
   // The Gemma 4 vision export's patch position embeddings: a one-hot of each
   // patch's coordinate times an INT8 table with per-channel scales. The
@@ -8903,6 +9227,114 @@ TEST(TensorRtGraphBuilderTest, RmsNormComputesVarianceAndWeightInFp32) {
       }
     }
   }
+}
+
+// A convolution with an FP32 filter computes in FP32 and reads its FLOAT32
+// network input as the network takes it, in every activation mode. The other
+// readers of that input get what the mode holds of it: its rounding to 16
+// bits.
+TEST(TensorRtGraphBuilderTest, Fp32ConvolutionReadsItsNetworkInputUnrounded) {
+  constexpr int32_t kSide = 4;
+  constexpr int kPixels = kSide * kSide;
+  // 1 + k / 4096 with k in [1, 15]: BF16 holds 1 for every one of them.
+  std::vector<float> x_values(kPixels);
+  for (int i = 0; i < kPixels; ++i) {
+    x_values[i] = 1.0f + static_cast<float>(i % 15 + 1) / 4096.0f;
+  }
+  // The convolution: 4096 * (the first pixel of a 2 x 2 patch) - 4096 = k.
+  const float filter_values[] = {4096.0f, 0.0f, 0.0f, 0.0f};
+  const float bias_value = -4096.0f;
+  const std::vector<float> minus_one(kPixels, -1.0f);
+
+  LiteRtModelT model;
+  auto& subgraph = model.EmplaceSubgraph();
+  const auto add_tensor = [&](const char* name,
+                              std::vector<int32_t> dims) -> LiteRtTensorT& {
+    auto& tensor = subgraph.EmplaceTensor();
+    tensor.SetName(name);
+    tensor.SetType(
+        MakeRankedTensorType(kLiteRtElementTypeFloat32, std::move(dims)));
+    return tensor;
+  };
+  const auto add_constant = [&](const char* name, std::vector<int32_t> dims,
+                                const float* values,
+                                size_t count) -> LiteRtTensorT& {
+    auto& tensor = add_tensor(name, std::move(dims));
+    SetWeightsFromUnownedBuffer(
+        tensor.Weights(),
+        litert::BufferRef<uint8_t>(reinterpret_cast<const uint8_t*>(values),
+                                   count * sizeof(float)));
+    return tensor;
+  };
+  auto& x = add_tensor("x", {1, kSide, kSide, 1});
+  subgraph.Inputs().push_back(&x);
+  auto& filter = add_constant("filter", {1, 2, 2, 1}, filter_values, 4);
+  auto& bias = add_constant("bias", {1}, &bias_value, 1);
+  auto& y = add_tensor("y", {1, kSide / 2, kSide / 2, 1});
+  auto& conv = subgraph.EmplaceOp();
+  conv.SetOpCode(kLiteRtOpCodeTflConv2d);
+  litert::internal::AttachInput(&x, conv);
+  litert::internal::AttachInput(&filter, conv);
+  litert::internal::AttachInput(&bias, conv);
+  litert::internal::AttachOutput(&y, conv);
+  tflite::Conv2DOptionsT conv_options;
+  conv_options.padding = tflite::Padding_VALID;
+  conv_options.stride_h = 2;
+  conv_options.stride_w = 2;
+  conv_options.dilation_h_factor = 1;
+  conv_options.dilation_w_factor = 1;
+  conv_options.fused_activation_function = tflite::ActivationFunctionType_NONE;
+  tflite::BuiltinOptionsUnion conv_holder;
+  conv_holder.Set(std::move(conv_options));
+  litert::internal::SetTflOptions(conv, std::move(conv_holder));
+  // Another reader of the same input: x - 1.
+  auto& offset = add_constant("offset", {1, kSide, kSide, 1}, minus_one.data(),
+                              minus_one.size());
+  auto& z = add_tensor("z", {1, kSide, kSide, 1});
+  auto& add = subgraph.EmplaceOp();
+  add.SetOpCode(kLiteRtOpCodeTflAdd);
+  litert::internal::AttachInput(&x, add);
+  litert::internal::AttachInput(&offset, add);
+  litert::internal::AttachOutput(&z, add);
+  tflite::BuiltinOptionsUnion add_holder;
+  add_holder.Set(tflite::AddOptionsT{});
+  litert::internal::SetTflOptions(add, std::move(add_holder));
+  subgraph.Outputs().push_back(&y);
+  subgraph.Outputs().push_back(&z);
+
+  litert::compiler::Subgraph graph(LrtGetCompilerContext(), &subgraph);
+  for (const auto& op : graph.Ops()) {
+    ASSERT_TRUE(litert::nvidia::IsTensorRtOpSupported(op));
+  }
+  // What each activation mode holds of a FLOAT32 value.
+  struct Mode {
+    const char* env;
+    float (*narrow)(float);
+  };
+  const Mode modes[] = {
+      {"bf16", [](float value) { return Bf16ToFloat(FloatToBf16(value)); }},
+      {"1", [](float value) { return Fp16ToFloat(Fp16Bits(value)); }},
+      {"0", [](float value) { return value; }},
+  };
+  for (const Mode& mode : modes) {
+    SCOPED_TRACE(mode.env);
+    ScopedTestEnv mode_env("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", mode.env);
+    auto built = litert::nvidia::BuildTensorRtEngine(graph);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    ASSERT_EQ(built->output_names.size(), 2);
+    const auto outputs = RunEngineFloatOutputs(
+        *built, x_values, {4, static_cast<size_t>(kPixels)});
+    // The first pixels of the four patches are x[0], x[2], x[8] and x[10]:
+    // nothing of them is lost, whatever the mode holds of x.
+    EXPECT_EQ(outputs[0], (std::vector<float>{1.0f, 3.0f, 9.0f, 11.0f}));
+    // The addition reads the mode's rounding of x: 1 under BF16.
+    for (int i = 0; i < kPixels; ++i) {
+      EXPECT_EQ(outputs[1][i], mode.narrow(x_values[i]) - 1.0f)
+          << "pixel " << i;
+    }
+  }
+  // The rounding the convolution must not read is a different value.
+  EXPECT_EQ(Bf16ToFloat(FloatToBf16(x_values[0])), 1.0f);
 }
 
 TEST(TensorRtGraphBuilderTest, Int32SumReducesAlongConstantAxis) {
