@@ -70,6 +70,17 @@ struct DispatchProfileMetrics {
   double cpu_unlock_ms = 0.0;
   int set_address_calls = 0;
   int set_address_skips = 0;
+  // Of the h2d_bytes: the host-to-device copies enqueued, and the bytes, the
+  // uploads and the kernel launches of the zero-copy upload that took the
+  // place of copies (zero_copy_upload.h).
+  int h2d_copies = 0;
+  size_t zero_copy_bytes = 0;
+  int zero_copy_entries = 0;
+  int zero_copy_launches = 0;
+  // The device-to-host copies the invocation enqueued on its stream before
+  // it synchronized: host outputs, the results of fused samplers that no
+  // kernel delivered, its own step's feed token and its output prefetch.
+  int d2h_copies = 0;
 };
 
 // Owns the optional CUDA events and emits one complete invocation profile.
