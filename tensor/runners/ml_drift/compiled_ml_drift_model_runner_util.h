@@ -35,12 +35,35 @@ limitations under the License.
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
+#include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/buffer.h"
 #include "tensor/internal/graph.h"
 
 namespace litert::tensor::ml_drift_runner_internal {
+
+// Sections of the runner's performance report. Use fixed keys and numeric
+// observations only; do not export model-provided names or dispatch labels.
+std::string WeightPackingJson(
+    const absl::flat_hash_map<std::string, MlDriftBuildContext::WeightPackStat>&
+        stats);
+std::string FcActivationJson(
+    absl::Span<const MlDriftFcActivationDecision> decisions);
+std::string DispatchSummaryJson(const ml_drift::ProfilingInfo& profile);
+
+// Bounded, opt-in per-pass diagnostics. No model data is retained.
+struct LoweringReport {
+  void RecordFc(const MlDriftFcActivationDecision& decision);
+  std::string FcJson() const;
+  std::string SdpaJson() const;
+
+  MlDriftSdpaStats sdpa;
+  size_t fc_count = 0;
+  size_t fc_selected = 0;
+  std::vector<MlDriftFcActivationDecision> examples;
+};
 
 // The weights (input 1) of the FullyConnected and EmbeddingLookup ops of an
 // execution plan.

@@ -994,6 +994,14 @@ class CompiledMlDriftModelRunner {
     conversion_ctx_.on_fc_activation_decision = std::move(observer);
   }
 
+  // Enable before the first Prepare(). Collection is separate from the
+  // caller's observer so enabling it does not replace an existing callback.
+  void EnablePerformanceReporting() {
+    ABSL_DCHECK(!prepared_);
+    if (prepared_ || report_) return;
+    report_ = std::make_unique<ml_drift_runner_internal::LoweringReport>();
+  }
+
   void SetSharedWeightsCache(SharedWeightsCache* shared_weights) {
     shared_weights_ = shared_weights;
     conversion_ctx_.shared_weight_descriptors =
@@ -1005,7 +1013,20 @@ class CompiledMlDriftModelRunner {
     if (prepared_) return absl::OkStatus();
     const absl::Cleanup release_observer = [this] {
       conversion_ctx_.on_fc_activation_decision = nullptr;
+      conversion_ctx_.sdpa_stats = nullptr;
     };
+    if (report_) {
+      *report_ = {};
+      conversion_ctx_.sdpa_stats = &report_->sdpa;
+      auto prev_observer =
+          std::exchange(conversion_ctx_.on_fc_activation_decision, nullptr);
+      conversion_ctx_.on_fc_activation_decision =
+          [report = report_.get(), observer = std::move(prev_observer)](
+              const MlDriftFcActivationDecision& decision) mutable {
+            report->RecordFc(decision);
+            if (observer) observer(decision);
+          };
+    }
     conversion_ctx_.external_weight_names = external_weights;
     conversion_ctx_.persists_shared_weights =
         shared_weights_ != nullptr && shared_weights_->on_upload != nullptr;
@@ -1090,6 +1111,7 @@ class CompiledMlDriftModelRunner {
       return absl::FailedPreconditionError(
           "BuildModel() has already been called");
     }
+    build_includes_prepare_ = !prepared_;
     const absl::Time compilation_start = absl::Now();
 
     LRT_TENSOR_RETURN_IF_ERROR(Prepare());
@@ -1424,6 +1446,55 @@ class CompiledMlDriftModelRunner {
   const absl::flat_hash_map<std::string, MlDriftBuildContext::WeightPackStat>&
   weight_pack_stats() const {
     return conversion_ctx_.weight_pack_stats;
+  }
+
+  // Pass snapshot for callers that opted in. Does not replay execution.
+  std::string CollectedPerformanceReportJson() const {
+    if (!report_ || !build_state_released_) return {};
+    return PerformanceReportJson().value();
+  }
+
+  // Returns one JSON record after a successful BuildModel(). Supply decisions
+  // captured by SetFcActivationObserver and an existing profile from this run
+  // if available. Missing observations are null, distinct from empty samples.
+  // Does not call Profile(): replaying inference can mutate decoder state.
+  // Phase times include work in an explicit Prepare(), but build_model_us
+  // measures just BuildModel(). Packing times overlap the compile phases.
+  absl::StatusOr<std::string> PerformanceReportJson(
+      std::optional<absl::Span<const MlDriftFcActivationDecision>> decisions =
+          std::nullopt,
+      const ml_drift::ProfilingInfo* profile = nullptr) const {
+    if (!build_state_released_) {
+      return absl::FailedPreconditionError(
+          "Performance report requires a successful BuildModel()");
+    }
+    const CompileTiming& t = compile_timing_;
+    return absl::StrCat(
+        R"({"schema_version":1,"backend":"ml_drift","compile":{)",
+        R"("build_model_us":)", absl::ToInt64Microseconds(compilation_time_),
+        R"(,"build_includes_prepare":)",
+        build_includes_prepare_ ? "true" : "false",
+        R"(,"rearrange_weights_us":)",
+        absl::ToInt64Microseconds(t.rearrange_weights), R"(,"lower_ops_us":)",
+        absl::ToInt64Microseconds(t.lower_ops), R"(,"build_gpu_model_us":)",
+        absl::ToInt64Microseconds(t.build_gpu_model),
+        R"(,"upload_shared_weights_us":)",
+        absl::ToInt64Microseconds(t.upload_shared_weights),
+        R"(,"upload_shared_weights_bytes":)", t.upload_shared_weights_bytes,
+        R"(,"zero_copy_tensors":)", t.num_zero_copy_tensors,
+        R"(,"init_context_us":)",
+        absl::ToInt64Microseconds(t.init_inference_context), R"(,"nodes":)",
+        t.num_nodes, R"(,"runtime_weight_conversions":)",
+        t.num_nodes_to_convert_weights, R"(},"weight_packing":)",
+        ml_drift_runner_internal::WeightPackingJson(weight_pack_stats()),
+        R"(,"fc_activations":)",
+        decisions ? ml_drift_runner_internal::FcActivationJson(*decisions)
+                  : (report_ ? report_->FcJson() : "null"),
+        R"(,"sdpa":)", report_ ? report_->SdpaJson() : "null",
+        R"(,"execution":)",
+        profile ? ml_drift_runner_internal::DispatchSummaryJson(*profile)
+                : "null",
+        "}");
   }
 
   // One-line summary of `compile_timing()` and `weight_pack_stats()`.
@@ -3407,6 +3478,8 @@ class CompiledMlDriftModelRunner {
   std::unique_ptr<ml_drift::GpuModelBuilder> model_builder_;
   ml_drift::GpuModel gpu_model_;
   InferenceContext inference_context_;
+  // Declared before `conversion_ctx_` so callbacks cannot outlive it.
+  std::unique_ptr<ml_drift_runner_internal::LoweringReport> report_;
   MlDriftBuildContext conversion_ctx_;
   // ML Drift may use INT8-activation convolutions (constructor argument or
   // `LRT_ALLOW_8BIT_CONVS=1`).
@@ -3425,6 +3498,7 @@ class CompiledMlDriftModelRunner {
   bool force_gpu_weight_conversion_ = false;
 
   absl::Duration compilation_time_;
+  bool build_includes_prepare_ = false;
   CompileTiming compile_timing_;
   bool env_initialized_ = false;
   bool prepared_ = false;
