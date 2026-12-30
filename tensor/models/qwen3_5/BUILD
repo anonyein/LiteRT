@@ -25,7 +25,11 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
-exports_files(["testdata/qwen3_5_0_8b_config.json"])
+exports_files([
+    "testdata/qwen3_5_0_8b_config.json",
+    "testdata/qwen3_5_0_8b_gguf_q4_0_text_goldens.json",
+    "testdata/real_size_hybrid_logits.txt",
+])
 
 cc_library(
     name = "qwen3_5_config",
@@ -614,12 +618,18 @@ cc_test(
         ":qwen3_5_forward_pass",
         ":qwen3_5_ops_ml_drift",
         ":qwen3_5_runtime",
+        ":qwen3_5_weights",
         ":test_model",
+        "//tensor",
+        "//tensor:buffer",
+        "//tensor:datatypes",
         "//tensor/examples/utils:tensor_mapping",
         "//tensor/models/common:ml_drift_runtime_backend",
+        "//tensor/models/common:weight_hooks",
         "//tensor/models/common:xnnpack_runtime_backend",
         "//tensor/models/common/testing:logit_matchers",
         "//tensor/utils:matchers",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
@@ -643,12 +653,18 @@ cc_test(
         ":qwen3_5_forward_pass",
         ":qwen3_5_ops_ml_drift",
         ":qwen3_5_runtime",
+        ":qwen3_5_weights",
         ":test_model",
+        "//tensor",
+        "//tensor:buffer",
+        "//tensor:datatypes",
         "//tensor/examples/utils:tensor_mapping",
         "//tensor/models/common:ml_drift_runtime_backend",
+        "//tensor/models/common:weight_hooks",
         "//tensor/models/common:xnnpack_runtime_backend",
         "//tensor/models/common/testing:logit_matchers",
         "//tensor/utils:matchers",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

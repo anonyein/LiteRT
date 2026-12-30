@@ -41,7 +41,6 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -86,7 +85,6 @@ limitations under the License.
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
-#include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
@@ -1322,24 +1320,26 @@ struct MlDriftDeviceState {
                                          is_texture_packed_quantized_weight;
         if (is_quantized_weight) {
           const int scale_type_int = static_cast<int>(expected_scale_type);
-          if (!persisted_weight_names.contains(
-                  absl::StrCat(name, ":scale:", scale_type_int))) {
+          const int f32_type_int =
+              static_cast<int>(ml_drift::DataType::kFloat32);
+          // FP16 runs persist promoted scales/zero points as `<kFloat32>`
+          // (matching Metal and WebGPU warm-cache loading).
+          const auto has_param = [&](absl::string_view kind) {
+            return persisted_weight_names.contains(
+                       absl::StrCat(name, kind, scale_type_int)) ||
+                   (expected_scale_type == ml_drift::DataType::kFloat16 &&
+                    persisted_weight_names.contains(
+                        absl::StrCat(name, kind, f32_type_int)));
+          };
+          if (!has_param(":scale:")) {
             continue;
           }
           // When both `:zp:` and `.sum_i` are persisted, long-prefill INT8
           // activation convolutions require `:zp_add:` as well; do not serve a
           // bufferless stub unless `:zp_add:` is also persisted.
-          const bool has_zp_add =
-              persisted_weight_names.contains(
-                  absl::StrCat(name, ":zp_add:", scale_type_int)) ||
-              (expected_scale_type == ml_drift::DataType::kFloat16 &&
-               persisted_weight_names.contains(absl::StrCat(
-                   name, ":zp_add:",
-                   static_cast<int>(ml_drift::DataType::kFloat32))));
-          if (persisted_weight_names.contains(
-                  absl::StrCat(name, ":zp:", scale_type_int)) &&
+          if (has_param(":zp:") &&
               persisted_weight_names.contains(absl::StrCat(name, ".sum_i")) &&
-              !has_zp_add) {
+              !has_param(":zp_add:")) {
             continue;
           }
         }
@@ -2589,7 +2589,24 @@ class MlDriftLayoutForwardPass : public ForwardPass {
         in_graph_kv_writes_(std::move(in_graph_kv_writes)) {}
 
   std::string PerformanceReportJson() const override {
-    return runner_->CollectedPerformanceReportJson();
+    std::string json = runner_->CollectedPerformanceReportJson();
+    if (json.empty()) return json;
+    const auto& gpu = state_->env.device().GetInfo();
+    const auto& cl = gpu.opencl_info;
+    if (cl.device_name.empty() || cl.driver_version.empty()) return json;
+    // Include the actual execution precision and storage, not just CLI flags.
+    const std::string capability = absl::StrCat(
+        gpu.GetComputeUnitsCount(), ":", gpu.GetMaxWorkGroupTotalSize(), ":",
+        static_cast<int>(state_->precision), ":",
+        static_cast<int>(MlDriftClBackend::GetStorageTypeForBuilder(
+            state_->env, /*env_initialized=*/true)));
+    const uint64_t device =
+        WeightCacheIdentifier(cl.vendor_name, cl.device_name, capability);
+    const uint64_t driver = WeightCacheIdentifier(
+        "opencl", cl.driver_version, cl.platform_version);
+    json.insert(1, absl::StrCat("\"tuning_device\":\"opencl:", device, ":",
+                                driver, "\","));
+    return json;
   }
 
   absl::Status InitPointers() {
@@ -3113,16 +3130,16 @@ class MlDriftLayoutForwardPass : public ForwardPass {
     } else {
       LRT_TENSOR_RETURN_IF_ERROR(state_->env.queue()->WaitForCompletion());
     }
-    if (!profiled_ && std::getenv("LRT_PROFILE") != nullptr &&
-        (std::string_view(std::getenv("LRT_PROFILE")) == "1" ||
-         std::string_view(std::getenv("LRT_PROFILE")) == "2")) {
+    const internal::ProfileMode profile_mode =
+        profiled_ ? internal::ProfileMode::kOff
+                  : internal::GetProfileModeFromEnv();
+    if (profile_mode != internal::ProfileMode::kOff) {
       profiled_ = true;
       // Wait for `env.queue()` and re-upload `in_head_` / `in_kv_write_pos_`
       // before `Profile()` runs on `profiling_queue()`, because ML Drift's
       // memory manager may reuse input buffers for later internal tensors
-      // during `Enqueue()`. Note: `Profile()` re-runs against already-mutated
-      // in-place state, which can affect subsequent steps when profiling
-      // stateful models.
+      // during `Enqueue()`. Snapshot and restore all mutable externally-bound
+      // state tensors so replay cannot corrupt subsequent steps.
       LRT_TENSOR_RETURN_IF_ERROR(state_->env.queue()->WaitForCompletion());
       for (size_t i = 0; i < in_head_.size(); ++i) {
         if (in_head_[i] == nullptr) continue;
@@ -3135,20 +3152,78 @@ class MlDriftLayoutForwardPass : public ForwardPass {
             kv_write_pos_host_.data(), state_->env.queue(), /*async=*/false));
       }
       LRT_TENSOR_RETURN_IF_ERROR(state_->env.queue()->WaitForCompletion());
-      auto prof = runner_->Profile();
-      if (prof.ok()) {
-        if (std::string_view(std::getenv("LRT_PROFILE")) == "2") {
-          internal::LogCompactProfile(*prof, graph_.seq_len, graph_.cache_len);
-        } else {
-          const std::string report = prof->GetDetailedReport();
-          std::cerr << "\n=== ML Drift Profile (seq_len=" << graph_.seq_len
-                    << ", cache_len=" << graph_.cache_len << ") ===\n"
-                    << report << "\n";
-          ABSL_LOG(INFO) << "=== ML Drift Profile (seq_len=" << graph_.seq_len
-                         << ", cache_len=" << graph_.cache_len << ") ===\n"
-                         << report;
+      std::vector<ml_drift::cl::Tensor*> mutable_tensors;
+      if (has_bound_device_state_) {
+        const internal::MutableProfileStates targets =
+            internal::CollectMutableProfileStates(layout_, graph_.cache_len,
+                                                  in_graph_kv_writes_);
+        const auto add_if_allocated = [&](ml_drift::cl::Tensor* tensor) {
+          if (tensor != nullptr &&
+              tensor->GetMemoryPtrForWriting() != nullptr) {
+            mutable_tensors.push_back(tensor);
+          }
+        };
+        for (int l : targets.kv_layers) {
+          if (l < static_cast<int>(state_->key_caches.size())) {
+            add_if_allocated(&state_->key_caches[l]);
+          }
+          if (l < static_cast<int>(state_->value_caches.size())) {
+            add_if_allocated(&state_->value_caches[l]);
+          }
+        }
+        for (int l : targets.conv_layers) {
+          if (l < static_cast<int>(state_->conv_states.size())) {
+            add_if_allocated(&state_->conv_states[l]);
+          }
+        }
+        for (int l : targets.recurrent_layers) {
+          if (l < static_cast<int>(state_->recurrent_states.size())) {
+            add_if_allocated(&state_->recurrent_states[l]);
+          }
         }
       }
+      std::vector<ml_drift::cl::Tensor> backups;
+      LRT_TENSOR_RETURN_IF_ERROR(internal::RunProfileWithStateRestore(
+          profile_mode, "ML Drift", graph_.seq_len, graph_.cache_len,
+          [&]() -> absl::Status {
+            if (mutable_tensors.empty()) return absl::OkStatus();
+            backups.resize(mutable_tensors.size());
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              LRT_TENSOR_RETURN_IF_ERROR(ml_drift::cl::CreateTensor(
+                  state_->env.context(), mutable_tensors[i]->GetDescriptor(),
+                  &backups[i]));
+            }
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              if (absl::Status status = CopyGpuTensorFull(
+                      state_->env, *mutable_tensors[i], backups[i]);
+                  !status.ok()) {
+                if (i > 0) {
+                  state_->env.queue()->WaitForCompletion().IgnoreError();
+                }
+                return status;
+              }
+            }
+            return state_->env.queue()->WaitForCompletion();
+          },
+          [&]() -> absl::Status {
+            if (mutable_tensors.empty()) return absl::OkStatus();
+            if (state_->env.profiling_queue() != nullptr) {
+              LRT_TENSOR_RETURN_IF_ERROR(
+                  state_->env.profiling_queue()->WaitForCompletion());
+            }
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              if (absl::Status status = CopyGpuTensorFull(
+                      state_->env, backups[i], *mutable_tensors[i]);
+                  !status.ok()) {
+                if (i > 0) {
+                  state_->env.queue()->WaitForCompletion().IgnoreError();
+                }
+                return status;
+              }
+            }
+            return state_->env.queue()->WaitForCompletion();
+          },
+          [&]() { return runner_->Profile(); }));
     }
     if (timing && !inputs.skip_logits) {
       LogDecodeTiming(t_start, t_enqueue, t_enqueued, handled_on_device);
@@ -3702,12 +3777,15 @@ absl::StatusOr<std::unique_ptr<ForwardPass>> CompileMlDriftLayoutPass(
                               &state->recurrent_states[l]));
           }
         } else {
+          // Leave `conv_state_<l>` on an internal output tensor (matching
+          // `seq_len > 1`) and copy it back in `UpdateDeviceState`. Aliasing
+          // it to `conv_state_in_<l>` introduces write-after-read hazards when
+          // `conv_state_<l>` is written before a consumer reads
+          // `conv_state_in_<l>` (e.g. decomposed state outputs scheduled
+          // before `logits`), and inter-workgroup data races when sibling
+          // workgroups share a key head in a fused decode conv kernel.
           LRT_TENSOR_RETURN_IF_ERROR(bind_external(
               absl::StrCat("conv_state_in_", l), &state->conv_states[l]));
-          if (graph.seq_len == 1) {
-            LRT_TENSOR_RETURN_IF_ERROR(bind_external(
-                absl::StrCat("conv_state_", l), &state->conv_states[l]));
-          }
           if (spec.kind == LayerStateKind::kConvRecurrent) {
             LRT_TENSOR_RETURN_IF_ERROR(
                 bind_external(absl::StrCat("recurrent_state_in_", l),
