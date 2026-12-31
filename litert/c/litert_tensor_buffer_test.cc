@@ -1027,6 +1027,10 @@ TEST(TensorBuffer, VulkanWriteThenReadWithoutIntermediateSubmit) {
   VulkanTestEnv test_env;
   ASSERT_NO_FATAL_FAILURE(InitVulkanTestEnv(&test_env));
   LiteRtEnvironment env = test_env.env;
+  auto& vk_env = *test_env.vk_env;
+
+  constexpr float kUpdatedTensorData[] = {50, 60, 70, 80};
+  static_assert(sizeof(kUpdatedTensorData) == sizeof(kTensorData));
 
   for (LiteRtTensorBufferType buffer_type :
        {kLiteRtTensorBufferTypeVulkanBufferPacked,
@@ -1069,7 +1073,116 @@ TEST(TensorBuffer, VulkanWriteThenReadWithoutIntermediateSubmit) {
     EXPECT_EQ(std::memcmp(host_mem_addr, kTensorData, sizeof(kTensorData)), 0);
     ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
 
+    // Write immediately followed by Clear (without an intermediate Read)
+    // exercises WAW synchronization against an unsubmitted upload. A missing
+    // barrier is only reliably caught with Vulkan synchronization validation.
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(host_mem_addr, kTensorData, sizeof(kTensorData));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    ASSERT_EQ(LiteRtClearTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeRead),
+              kLiteRtStatusOk);
+    std::vector<uint8_t> zero_data(sizeof(kTensorData), 0);
+    EXPECT_EQ(std::memcmp(host_mem_addr, zero_data.data(), zero_data.size()),
+              0);
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    // Clear followed immediately by Write avoids a blocking wait because
+    // neither buffer clears nor image clears touch the staging buffer.
+    ASSERT_EQ(LiteRtClearTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+    const uint64_t epoch_after_clear = vk_env.completed_wait_epoch();
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(host_mem_addr, kUpdatedTensorData, sizeof(kUpdatedTensorData));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+    EXPECT_EQ(vk_env.completed_wait_epoch(), epoch_after_clear);
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeRead),
+              kLiteRtStatusOk);
+    EXPECT_EQ(std::memcmp(host_mem_addr, kUpdatedTensorData,
+                          sizeof(kUpdatedTensorData)),
+              0);
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    // Consecutive writes without an intermediate submit must wait before
+    // overwriting the persistent staging buffer.
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(host_mem_addr, kTensorData, sizeof(kTensorData));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    const uint64_t epoch_before_overwrite = vk_env.completed_wait_epoch();
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(host_mem_addr, kUpdatedTensorData, sizeof(kUpdatedTensorData));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+    EXPECT_GT(vk_env.completed_wait_epoch(), epoch_before_overwrite);
+
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeRead),
+              kLiteRtStatusOk);
+    EXPECT_EQ(std::memcmp(host_mem_addr, kUpdatedTensorData,
+                          sizeof(kUpdatedTensorData)),
+              0);
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    // Writing again after an async submission must wait for the in-flight copy
+    // before reusing the staging buffer.
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(host_mem_addr, kTensorData, sizeof(kTensorData));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    const uint64_t epoch_before_async_overwrite = vk_env.completed_wait_epoch();
+    LITERT_ASSERT_OK(vk_env.SubmitCommandBuffer(/*wait_for_completion=*/false));
+    EXPECT_EQ(vk_env.completed_wait_epoch(), epoch_before_async_overwrite);
+
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(host_mem_addr, kUpdatedTensorData, sizeof(kUpdatedTensorData));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+    EXPECT_GT(vk_env.completed_wait_epoch(), epoch_before_async_overwrite);
+
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeRead),
+              kLiteRtStatusOk);
+    EXPECT_EQ(std::memcmp(host_mem_addr, kUpdatedTensorData,
+                          sizeof(kUpdatedTensorData)),
+              0);
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    // Destroying a tensor buffer with a pending upload must wait before freeing
+    // the staging buffer and GPU tensor.
+    ASSERT_EQ(LiteRtLockTensorBuffer(tensor_buffer, &host_mem_addr,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(host_mem_addr, kTensorData, sizeof(kTensorData));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(tensor_buffer), kLiteRtStatusOk);
+
+    const uint64_t epoch_before_destroy = vk_env.completed_wait_epoch();
     LiteRtDestroyTensorBuffer(tensor_buffer);
+    EXPECT_GT(vk_env.completed_wait_epoch(), epoch_before_destroy);
+
+    // Destroying a tensor buffer with a pending clear must wait before freeing
+    // the GPU tensor.
+    LiteRtTensorBuffer clear_tensor_buffer;
+    ASSERT_EQ(LiteRtCreateManagedTensorBuffer(env, buffer_type, &kTensorType,
+                                              sizeof(kTensorData),
+                                              &clear_tensor_buffer),
+              kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtClearTensorBuffer(clear_tensor_buffer), kLiteRtStatusOk);
+    const uint64_t epoch_before_clear_destroy = vk_env.completed_wait_epoch();
+    LiteRtDestroyTensorBuffer(clear_tensor_buffer);
+    EXPECT_GT(vk_env.completed_wait_epoch(), epoch_before_clear_destroy);
   }
 }
 

@@ -1831,7 +1831,8 @@ absl::StatusOr<std::vector<int>> ValidateAndBuildBenchmarkPrompt(
   if (options.num_runs <= 0) {
     return absl::InvalidArgumentError("num_runs must be positive");
   }
-  if (options.prefill_tokens + options.decode_steps > max_seq_len) {
+  if (options.prefill_tokens > max_seq_len ||
+      options.decode_steps > max_seq_len - options.prefill_tokens) {
     return absl::InvalidArgumentError(absl::StrCat(
         "prefill_tokens (", options.prefill_tokens, ") + decode_steps (",
         options.decode_steps, ") exceeds max_seq_len (", max_seq_len, ")"));
@@ -1843,9 +1844,11 @@ absl::StatusOr<std::vector<int>> ValidateAndBuildBenchmarkPrompt(
       prompt[i] = options.prompt_tokens[i % options.prompt_tokens.size()];
     }
   } else {
-    const int mod = std::max(1, vocab_size - 1);
+    const int64_t mod =
+        std::max<int64_t>(1, static_cast<int64_t>(vocab_size) - 1);
     for (int i = 0; i < options.prefill_tokens; ++i) {
-      prompt[i] = 1 + ((i * 7 + 3) % mod);
+      prompt[i] =
+          static_cast<int>(1 + ((static_cast<int64_t>(i) * 7 + 3) % mod));
     }
   }
   return prompt;
@@ -1909,8 +1912,14 @@ BenchmarkMetrics FinalizeBenchmarkMetrics(
   }
   metrics.peak_rss_bytes = GetPeakRssBytes();
   metrics.phys_footprint_bytes = GetPhysFootprintBytes();
-  metrics.peak_phys_footprint_bytes = GetPeakPhysFootprintBytes();
+  metrics.peak_phys_footprint_bytes =
+      std::max(GetPeakPhysFootprintBytes(), metrics.phys_footprint_bytes);
   for (const MemorySnapshot& snapshot : memory_stages) {
+    metrics.peak_rss_bytes = std::max(
+        metrics.peak_rss_bytes,
+        std::max(snapshot.peak_rss_bytes, snapshot.rss_bytes));
+    metrics.peak_phys_footprint_bytes = std::max(
+        metrics.peak_phys_footprint_bytes, snapshot.phys_footprint_bytes);
     // The `warmup` stage wins; `benchmark_end` is the fallback without warmup.
     if (snapshot.stage == "warmup" ||
         (metrics.steady_rss_bytes == 0 && snapshot.stage == "benchmark_end")) {
