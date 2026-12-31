@@ -814,6 +814,15 @@ struct HasDefaultBucketedPrefillMaxTokens<
     T, std::void_t<decltype(T::kDefaultBucketedPrefillMaxTokens)>>
     : std::true_type {};
 
+// Returns true if any mapped linear tensor in `gguf_loader` would be
+// re-quantized by `LinearWeightQuantizationHooks` for `scheme` with a lossy
+// transition, inspecting only tensor metadata until the first match.
+bool GgufHasLossyLinearRequantization(
+    const GgufLoader& gguf_loader,
+    const absl::flat_hash_map<std::string, std::string>& graph_to_checkpoint,
+    WeightQuantization scheme,
+    absl::FunctionRef<bool(absl::string_view)> is_linear_weight);
+
 }  // namespace runtime_internal
 
 template <class ModelTraits>
@@ -1675,15 +1684,27 @@ TextDecoderRuntime<T>::CreateInternal(
         options.weight_quantization == WeightQuantization::kInt4Channel ||
         options.weight_quantization == WeightQuantization::kMixedQ2Q4Channel ||
         options.weight_quantization == WeightQuantization::kMixedQ2ChannelQ4) {
+      NamePredicate is_linear = [](absl::string_view name) {
+        if constexpr (runtime_internal::HasIsGgufLinearWeight<T>::value) {
+          return T::IsGgufLinearWeight(name);
+        } else {
+          return runtime_internal::IsGgufLinearWeight(name);
+        }
+      };
+      if (gguf_loader != nullptr && gguf_graph_to_checkpoint != nullptr &&
+          runtime_internal::GgufHasLossyLinearRequantization(
+              *gguf_loader, *gguf_graph_to_checkpoint,
+              options.weight_quantization, is_linear)) {
+        ABSL_LOG(WARNING)
+            << "Requesting load-time RTN quantization (--weights="
+            << WeightQuantizationName(options.weight_quantization)
+            << ") on a GGUF checkpoint; already-quantized tensors will be "
+               "re-quantized with potential accuracy loss (for example, "
+               "re-quantizing Q4_0 to INT2). Use --weights=none to preserve "
+               "checkpoint quantization.";
+      }
       weights.Register<LinearWeightQuantizationHooks>(
-          options.weight_quantization,
-          [](absl::string_view name) {
-            if constexpr (runtime_internal::HasIsGgufLinearWeight<T>::value) {
-              return T::IsGgufLinearWeight(name);
-            } else {
-              return runtime_internal::IsGgufLinearWeight(name);
-            }
-          },
+          options.weight_quantization, std::move(is_linear),
           use_blockwise_int2);
     }
     T::RegisterGgufCheckpointHooks(weights, config);
@@ -1904,7 +1925,7 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunChunkedPrefillInternal(
   const int seq_len = static_cast<int>(tokens.size());
   const int chunk_size = prefill_chunk_size_;
   const bool use_kv_only =
-      last_token_logits_only && HasKvOnlyPrefix() && seq_len >= 2;
+      last_token_logits_only && UseKvOnlyPrefixInAppend() && seq_len >= 2;
   const int chunk_limit = use_kv_only ? (seq_len - 1) : seq_len;
   LRT_TENSOR_RETURN_IF_ERROR(ResetSequence());
   last_prefill_compile_duration_ = absl::ZeroDuration();
@@ -1916,39 +1937,50 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunChunkedPrefillInternal(
     all_logits.reserve(static_cast<size_t>(seq_len) * layout_.vocab_size);
   }
 
+  ForwardPass* reusable_append_pass = nullptr;
+  if (last_token_logits_only && use_kv_only == UseKvOnlyPrefixInAppend()) {
+    if (auto it = append_passes_.find(chunk_size); it != append_passes_.end()) {
+      reusable_append_pass = it->second.get();
+    }
+  }
+
   int offset = 0;
   while (offset + chunk_size <= chunk_limit) {
-    if (prefill_pass_ == nullptr || prefill_seq_len_ != chunk_size ||
-        prefill_cache_len_ != max_seq_len_ ||
-        prefill_last_token_only_ != last_token_logits_only ||
-        prefill_kv_only_ != use_kv_only) {
-      prefill_pass_.reset();
-      released_prefill_report_.reset();
-      const absl::Time compile_start = absl::Now();
-      if (use_kv_only) {
-        LRT_TENSOR_ASSIGN_OR_RETURN(
-            prefill_pass_,
-            backend_->CompileKvOnlyPrefix(config_, weights_, chunk_size,
-                                          /*cache_len=*/max_seq_len_));
-      } else {
-        LRT_TENSOR_ASSIGN_OR_RETURN(
-            prefill_pass_, backend_->Compile(config_, weights_, chunk_size,
-                                             /*cache_len=*/max_seq_len_,
-                                             last_token_logits_only));
+    ForwardPass* active_pass = reusable_append_pass;
+    if (active_pass == nullptr) {
+      if (prefill_pass_ == nullptr || prefill_seq_len_ != chunk_size ||
+          prefill_cache_len_ != max_seq_len_ ||
+          prefill_last_token_only_ != last_token_logits_only ||
+          prefill_kv_only_ != use_kv_only) {
+        prefill_pass_.reset();
+        released_prefill_report_.reset();
+        const absl::Time compile_start = absl::Now();
+        if (use_kv_only) {
+          LRT_TENSOR_ASSIGN_OR_RETURN(
+              prefill_pass_,
+              backend_->CompileKvOnlyPrefix(config_, weights_, chunk_size,
+                                            /*cache_len=*/max_seq_len_));
+        } else {
+          LRT_TENSOR_ASSIGN_OR_RETURN(
+              prefill_pass_, backend_->Compile(config_, weights_, chunk_size,
+                                               /*cache_len=*/max_seq_len_,
+                                               last_token_logits_only));
+        }
+        prefill_seq_len_ = chunk_size;
+        prefill_cache_len_ = max_seq_len_;
+        prefill_last_token_only_ = last_token_logits_only;
+        prefill_kv_only_ = use_kv_only;
+        last_prefill_compile_duration_ += absl::Now() - compile_start;
+        RecordMemoryStage("prefill_compiled");
       }
-      prefill_seq_len_ = chunk_size;
-      prefill_cache_len_ = max_seq_len_;
-      prefill_last_token_only_ = last_token_logits_only;
-      prefill_kv_only_ = use_kv_only;
-      last_prefill_compile_duration_ += absl::Now() - compile_start;
-      RecordMemoryStage("prefill_compiled");
+      active_pass = prefill_pass_.get();
     }
     const bool is_final_chunk =
         !use_kv_only && (offset + chunk_size == seq_len);
     const absl::Time run_start = absl::Now();
     LRT_TENSOR_ASSIGN_OR_RETURN(
         ForwardOutputs chunk_out,
-        RunCachedStep(prefill_pass_.get(), tokens.subspan(offset, chunk_size),
+        RunCachedStep(active_pass, tokens.subspan(offset, chunk_size),
                       last_token_logits_only,
                       sample_argmax_only && is_final_chunk,
                       /*skip_logits=*/use_kv_only ||
@@ -2019,13 +2051,15 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunPrefillInternal(
                        layout_.vocab_size, ")"));
     }
   }
-  const bool use_kv_only =
-      last_token_logits_only && HasKvOnlyPrefix() && seq_len >= 2;
+  const bool use_chunk_kv_only =
+      last_token_logits_only && UseKvOnlyPrefixInAppend() && seq_len >= 2;
   if (prefill_chunk_size_ > 0 &&
-      (use_kv_only ? (seq_len - 1) : seq_len) >= prefill_chunk_size_) {
+      (use_chunk_kv_only ? (seq_len - 1) : seq_len) >= prefill_chunk_size_) {
     return RunChunkedPrefillInternal(tokens, last_token_logits_only,
                                      sample_argmax_only, sample_top_k);
   }
+  const bool use_kv_only =
+      last_token_logits_only && HasKvOnlyPrefix() && seq_len >= 2;
   if (last_token_logits_only && UseBucketsForPrefill(seq_len)) {
     // The fixed `prefill_buckets` passes (then decode steps) from the start of
     // a new sequence (`RunAppend` resets the state at position 0).

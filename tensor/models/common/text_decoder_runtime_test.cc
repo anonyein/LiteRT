@@ -38,11 +38,13 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"  // from @com_google_absl
+#include "absl/base/log_severity.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/flags/declare.h"  // from @com_google_absl
 #include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/flags/reflection.h"  // from @com_google_absl
+#include "absl/log/scoped_mock_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -55,6 +57,7 @@ limitations under the License.
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
+#include "tensor/examples/gguf/gguf_loader.h"
 #include "tensor/examples/utils/minijson.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/internal/type_id.h"
@@ -87,6 +90,8 @@ ABSL_DECLARE_FLAG(bool, warmup);
 namespace litert::tensor::models::common::runtime_internal {
 namespace {
 
+using ::testing::_;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
@@ -711,6 +716,7 @@ struct FakeDeferredControl {
   // Time each `Compile` call takes.
   absl::Duration compile_delay;
   std::vector<std::pair<int, int>> compiled_passes;
+  std::vector<std::pair<int, int>> kv_only_compiled_passes;
   std::vector<std::vector<std::pair<int, int>>> compile_batches;
   // When set, `Run()` returns these as on-device top-k results for passes
   // with `sample_top_k > 0` instead of the full logits.
@@ -907,6 +913,15 @@ class FakeDeferredBackend : public RuntimeBackend<FakePipelinedConfig> {
     if (ctrl_->queued_steps > 0) ++ctrl_->compiles_with_queued_steps;
     absl::SleepFor(ctrl_->compile_delay);
     ctrl_->compiled_passes.emplace_back(seq_len, cache_len);
+    return std::make_unique<FakeDeferredForwardPass>(config.vocab_size, seq_len,
+                                                     ctrl_);
+  }
+  absl::StatusOr<std::unique_ptr<ForwardPass>> CompileKvOnlyPrefix(
+      const FakePipelinedConfig& config,
+      ::litert::tensor::examples::TensorMapping&, int seq_len,
+      int cache_len) override {
+    if (ctrl_->queued_steps > 0) ++ctrl_->compiles_with_queued_steps;
+    ctrl_->kv_only_compiled_passes.emplace_back(seq_len, cache_len);
     return std::make_unique<FakeDeferredForwardPass>(config.vocab_size, seq_len,
                                                      ctrl_);
   }
@@ -1335,6 +1350,283 @@ TEST(PerformanceReportTest, PairWorkerValidatesFlagsAndRunsStdioLoop) {
   ASSERT_OK_AND_ASSIGN(const std::string report,
                        testing::ReadFileContents(ok_path));
   EXPECT_THAT(report, HasSubstr(R"("schema_version":1)"));
+}
+
+absl::Status WriteMinimalGgufForTest(const std::string& path,
+                                     absl::string_view tensor_name,
+                                     absl::Span<const uint64_t> gguf_dims,
+                                     uint32_t ggml_type, size_t payload_bytes) {
+  std::string data;
+  auto append_le = [&](uint64_t v, int width) {
+    for (int i = 0; i < width; ++i) {
+      data.push_back(static_cast<char>((v >> (i * 8)) & 0xFFu));
+    }
+  };
+  append_le(0x46554747u, 4);  // "GGUF"
+  append_le(3u, 4);           // version 3
+  append_le(1u, 8);           // 1 tensor
+  append_le(0u, 8);           // 0 metadata KVs
+  append_le(tensor_name.size(), 8);
+  data.append(tensor_name.data(), tensor_name.size());
+  append_le(gguf_dims.size(), 4);
+  for (uint64_t d : gguf_dims) append_le(d, 8);
+  append_le(ggml_type, 4);
+  append_le(0u, 8);  // tensor offset
+  constexpr size_t kAlign = 32;
+  data.append((kAlign - (data.size() % kAlign)) % kAlign, '\0');
+  data.append(payload_bytes, '\0');
+  data.append((kAlign - (payload_bytes % kAlign)) % kAlign, '\0');
+  return testing::WriteFileContents(path, data);
+}
+
+TensorHandle MakeFp32TestWeight(absl::string_view name) {
+  return TensorHandle(TensorInit{.name = std::string(name),
+                                 .type = Type::kFP32,
+                                 .shape = {2, 32},
+                                 .buffer = std::vector<float>(64, 0.25f)});
+}
+
+TEST(WeightHooksWarningTest, ClassifiesLossyTransitions) {
+  EXPECT_FALSE(IsLossyRequantization(Type::kFP32, WeightQuantization::kQ4_0));
+  EXPECT_FALSE(
+      IsLossyRequantization(Type::kBF16, WeightQuantization::kMixedQ2Q4Channel));
+  EXPECT_FALSE(IsLossyRequantization(Type::kI8, WeightQuantization::kNone));
+  EXPECT_FALSE(
+      IsLossyRequantization(Type::kI8, WeightQuantization::kInt8Channel));
+  EXPECT_FALSE(IsLossyRequantization(Type::kI4, WeightQuantization::kQ4_0));
+  EXPECT_TRUE(IsLossyRequantization(Type::kI8, WeightQuantization::kQ4_0));
+  EXPECT_TRUE(
+      IsLossyRequantization(Type::kI8, WeightQuantization::kInt4Channel));
+  EXPECT_TRUE(
+      IsLossyRequantization(Type::kI4, WeightQuantization::kInt4Channel));
+  EXPECT_TRUE(
+      IsLossyRequantization(Type::kI4, WeightQuantization::kMixedQ2Q4Channel));
+
+  // Granularity and symmetry checks when `source_quantization` is supplied.
+  const PerChannelAffineQuantization sym_pc({1.0f, 1.0f}, ZeroPoints{}, 0);
+  const PerChannelAffineQuantization asym_pc({1.0f, 1.0f},
+                                             ZeroPoints::Int({1, 2}), 0);
+  const BlockwiseQuantization sym_q8({1.0f, 1.0f}, ZeroPoints{}, 32, 0);
+  const BlockwiseQuantization sym_q4_32({1.0f, 1.0f}, ZeroPoints{},
+                                        kQ4_0BlockSize, 0);
+  const BlockwiseQuantization sym_q4_16({1.0f, 1.0f}, ZeroPoints{}, 16, 0);
+  const BlockwiseQuantization asym_q4({1.0f, 1.0f},
+                                      ZeroPoints::Float({0.5f, -0.5f}),
+                                      kQ4_0BlockSize, 0);
+  const auto lazy_asym_q4 = BlockwiseQuantization::CreateLazily(
+      kQ4_0BlockSize, 0, 2,
+      []() { return BlockwiseQuantization::MaterializedBlockwiseParams{}; },
+      BlockwiseQuantization::LazyOptions{
+          .zero_points = BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat});
+  EXPECT_FALSE(IsLossyRequantization(Type::kI8,
+                                     WeightQuantization::kInt8Channel,
+                                     &sym_pc));
+  EXPECT_TRUE(IsLossyRequantization(Type::kI8, WeightQuantization::kInt8Channel,
+                                    &asym_pc));
+  EXPECT_TRUE(IsLossyRequantization(Type::kI8, WeightQuantization::kInt8Channel,
+                                    &sym_q8));
+  EXPECT_FALSE(
+      IsLossyRequantization(Type::kI4, WeightQuantization::kQ4_0, &sym_q4_32));
+  EXPECT_TRUE(
+      IsLossyRequantization(Type::kI4, WeightQuantization::kQ4_0, &sym_q4_16));
+  EXPECT_TRUE(
+      IsLossyRequantization(Type::kI4, WeightQuantization::kQ4_0, &asym_q4));
+  EXPECT_TRUE(IsLossyRequantization(Type::kI4, WeightQuantization::kQ4_0,
+                                    lazy_asym_q4.get()));
+  EXPECT_FALSE(lazy_asym_q4->IsMaterialized());
+  EXPECT_TRUE(
+      IsLossyRequantization(Type::kI4, WeightQuantization::kQ4_0, &sym_pc));
+}
+
+TEST(WeightHooksWarningTest, WarnsOncePerTransitionPerHookInstance) {
+  auto make_i8 = [](absl::string_view name) {
+    return QuantizeTensorToInt8Channel(name, MakeFp32TestWeight(name));
+  };
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         AllOf(HasSubstr("Lossy load-time RTN"),
+                               HasSubstr("8-bit"), HasSubstr("q4_0"),
+                               HasSubstr("--weights=none"))))
+        .Times(1);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         AllOf(HasSubstr("Lossy load-time RTN"),
+                               HasSubstr("8-bit"), HasSubstr("int4_channel"))))
+        .Times(1);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                         AllOf(HasSubstr("Lossy load-time RTN"),
+                               HasSubstr("4-bit"), HasSubstr("int4_channel"))))
+        .Times(1);
+    log.StartCapturingLogs();
+
+    ASSERT_OK_AND_ASSIGN(TensorHandle w1, make_i8("w1"));
+    ASSERT_OK_AND_ASSIGN(TensorHandle w2, make_i8("w2"));
+    LinearWeightQuantizationHooks hooks(WeightQuantization::kQ4_0,
+                                        [](absl::string_view) { return true; });
+    ASSERT_OK(hooks.OnLoaded("w1", w1));
+    ASSERT_OK(hooks.OnLoaded("w2", w2));
+
+    // Distinct transitions (kI8 -> kInt4Channel, kI4 -> kInt4Channel) each warn
+    // once; a second kI4 tensor is deduplicated.
+    ASSERT_OK_AND_ASSIGN(TensorHandle w3, make_i8("w3"));
+    ASSERT_OK_AND_ASSIGN(
+        TensorHandle w4,
+        QuantizeTensorToQ4_0("w4", MakeFp32TestWeight("w4")));
+    ASSERT_OK_AND_ASSIGN(
+        TensorHandle w5,
+        QuantizeTensorToQ4_0("w5", MakeFp32TestWeight("w5")));
+    LinearWeightQuantizationHooks qc4_hooks(
+        WeightQuantization::kInt4Channel,
+        [](absl::string_view) { return true; });
+    ASSERT_OK(qc4_hooks.OnLoaded("w3", w3));
+    ASSERT_OK(qc4_hooks.OnLoaded("w4", w4));
+    ASSERT_OK(qc4_hooks.OnLoaded("w5", w5));
+
+    // FP32 quantization does not trigger a lossy re-quantization warning.
+    TensorHandle fp = MakeFp32TestWeight("fp");
+    ASSERT_OK(hooks.OnLoaded("fp", fp));
+  }
+
+  // A separate hook instance (e.g. a second model load) warns independently.
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("q4_0")))
+        .Times(1);
+    log.StartCapturingLogs();
+    ASSERT_OK_AND_ASSIGN(TensorHandle w, make_i8("w"));
+    LinearWeightQuantizationHooks fresh(WeightQuantization::kQ4_0,
+                                        [](absl::string_view) { return true; });
+    ASSERT_OK(fresh.OnLoaded("w", w));
+  }
+}
+
+TEST(WeightHooksWarningTest, WarnsOnLossyTiedHeadRequantization) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(
+      log, Log(absl::LogSeverity::kWarning, _,
+               AllOf(HasSubstr("tied lm_head"), HasSubstr("int8_channel"),
+                     HasSubstr("--int8_head"))))
+      .Times(1);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                       AllOf(HasSubstr("tied lm_head"), HasSubstr("q4_0"))))
+      .Times(1);
+  log.StartCapturingLogs();
+
+  WeightMap map;
+  map.Add("embed", {2, 32});
+  examples::LazyTensorMapping weights = map.SyntheticWeights(/*seed=*/1);
+  TensorHandle bw_i8_embed(TensorInit{
+      .name = "embed",
+      .type = Type::kI8,
+      .shape = {2, 32},
+      .buffer = std::vector<int8_t>(64, 1),
+      .quantization = std::make_shared<BlockwiseQuantization>(
+          std::vector<float>{0.5f, 0.5f}, ZeroPoints{}, 32, 0)});
+  RuntimeOptions int8_head_opts;
+  int8_head_opts.quantize_tied_head = true;
+  ASSERT_OK(PrepareEmbeddingTable(int8_head_opts, "embed", 2, 32, weights,
+                                  bw_i8_embed, /*tie_word_embeddings=*/true,
+                                  /*use_blockwise_int2=*/false)
+                .status());
+
+  ASSERT_OK_AND_ASSIGN(
+      TensorHandle pc_i8_embed,
+      QuantizeTensorToInt8Channel("embed", MakeFp32TestWeight("embed")));
+  RuntimeOptions q4_head_opts;
+  q4_head_opts.weight_quantization = WeightQuantization::kQ4_0;
+  ASSERT_OK(PrepareEmbeddingTable(q4_head_opts, "embed", 2, 32, weights,
+                                  pc_i8_embed, /*tie_word_embeddings=*/true,
+                                  /*use_blockwise_int2=*/false)
+                .status());
+}
+
+TEST(WeightHooksWarningTest, GgufPreflightChecksMetadataEligibility) {
+  // Eager GGUF metadata preflight ignores kNone/kInt8Channel, F32, matching
+  // Q4_0, and skipped Q4_1, and warns on tensors `LinearWeightQuantizationHooks`
+  // will re-quantize.
+  const absl::flat_hash_map<std::string, std::string> mapping = {
+      {"layers.0.q_proj.weight", "blk.0.attn_q.weight"}};
+  const auto all_linear = [](absl::string_view) { return true; };
+  auto check_gguf = [&](absl::string_view filename, uint32_t ggml_type,
+                        size_t payload_bytes, WeightQuantization scheme) {
+    const std::string path = absl::StrCat(::testing::TempDir(), "/", filename);
+    EXPECT_THAT(WriteMinimalGgufForTest(path, "blk.0.attn_q.weight", {32, 2},
+                                        ggml_type, payload_bytes),
+                ::absl_testing::IsOk());
+    absl::StatusOr<std::unique_ptr<GgufLoader>> loader = GgufLoader::Load(path);
+    EXPECT_THAT(loader.status(), ::absl_testing::IsOk());
+    if (!loader.ok()) return false;
+    return GgufHasLossyLinearRequantization(**loader, mapping, scheme,
+                                            all_linear);
+  };
+  EXPECT_FALSE(check_gguf("warn_q8_int8.gguf", kGgmlTypeQ8_0, 2 * 34,
+                          WeightQuantization::kInt8Channel));
+  EXPECT_FALSE(check_gguf("warn_f32.gguf", kGgmlTypeF32, 2 * 32 * 4,
+                          WeightQuantization::kQ4_0));
+  EXPECT_FALSE(check_gguf("warn_q4_0.gguf", kGgmlTypeQ4_0, 2 * 18,
+                          WeightQuantization::kQ4_0));
+  EXPECT_FALSE(check_gguf("warn_q4_1.gguf", kGgmlTypeQ4_1, 2 * 20,
+                          WeightQuantization::kQ4_0));
+  EXPECT_TRUE(check_gguf("warn_q8_0.gguf", kGgmlTypeQ8_0, 2 * 34,
+                         WeightQuantization::kQ4_0));
+  EXPECT_TRUE(check_gguf("warn_q4_0_qc4.gguf", kGgmlTypeQ4_0, 2 * 18,
+                         WeightQuantization::kInt4Channel));
+}
+
+TEST(ChunkedPrefillTest, ReusesPreCompiledAppendPass) {
+  using Runtime = TextDecoderRuntime<FakePipelinedTraits>;
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      auto rt,
+      Runtime::CreateSynthetic(
+          {}, {.max_seq_len = 16, .prefill_chunk_size = 2},
+          std::make_unique<FakeDeferredBackend>(&ctrl)));
+  // Populate `append_passes_[2]` via a first-turn Append call, then verify
+  // chunked Prefill reuses it instead of compiling a second (2, 16) pass.
+  ASSERT_OK(rt->Append({1, 2, 3, 4}).status());
+  const size_t compiles_after_append = ctrl.compiled_passes.size();
+  ASSERT_OK(
+      rt->Prefill({1, 2, 3, 4}, /*last_token_logits_only=*/true).status());
+  EXPECT_EQ(ctrl.compiled_passes.size(), compiles_after_append);
+}
+
+TEST(ChunkedPrefillTest, EarlySlicesKvSharedLogitsCompilesNonKvOnlyChunk) {
+  struct EarlySliceTraits : FakePipelinedTraits {
+    static bool SupportsKvOnlyPrefix(const Config&) { return true; }
+    static bool EarlySlicesKvSharedLogits(const Config&) { return true; }
+  };
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      auto rt,
+      TextDecoderRuntime<EarlySliceTraits>::CreateSynthetic(
+          {}, {.max_seq_len = 16, .prefill_chunk_size = 2},
+          std::make_unique<FakeDeferredBackend>(&ctrl)));
+  ASSERT_OK(rt->Prefill({1, 2}, /*last_token_logits_only=*/true).status());
+  EXPECT_THAT(ctrl.kv_only_compiled_passes, IsEmpty());
+  EXPECT_THAT(ctrl.compiled_passes, ::testing::Contains(Pair(2, 16)));
+}
+
+TEST(ChunkedPrefillTest, SingleTokenPrefillDoesNotReuseKvOnlyAppendPass) {
+  struct KvOnlyTraits : FakePipelinedTraits {
+    static bool SupportsKvOnlyPrefix(const Config&) { return true; }
+  };
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      auto rt,
+      TextDecoderRuntime<KvOnlyTraits>::CreateSynthetic(
+          {}, {.max_seq_len = 16, .prefill_chunk_size = 1},
+          std::make_unique<FakeDeferredBackend>(&ctrl)));
+  // Multi-token Append compiles a KV-only append pass for chunk size 1.
+  ASSERT_OK(rt->Append({1, 2}).status());
+  ASSERT_THAT(ctrl.kv_only_compiled_passes, ::testing::Contains(Pair(1, 16)));
+  const size_t kv_only_before = ctrl.kv_only_compiled_passes.size();
+  const size_t compiles_before = ctrl.compiled_passes.size();
+  // 1-token Prefill needs logits (`use_kv_only == false`) and must not reuse
+  // the KV-only append pass stored under `append_passes_[1]`.
+  ASSERT_OK(rt->Prefill({3}, /*last_token_logits_only=*/true).status());
+  EXPECT_EQ(ctrl.kv_only_compiled_passes.size(), kv_only_before);
+  EXPECT_EQ(ctrl.compiled_passes.size(), compiles_before + 1);
+  EXPECT_THAT(ctrl.compiled_passes.back(), Pair(1, 16));
 }
 
 TEST(ExtractTopKLogitsTest, OrdersByLogitThenTokenAndSkipsNaN) {
