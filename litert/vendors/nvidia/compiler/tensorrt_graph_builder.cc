@@ -63,7 +63,9 @@
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/diffusion_conv_weights.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/diffusion_tensor_ops.h"
 #include "litert/vendors/nvidia/compiler/element_scatter.h"
 #include "litert/vendors/nvidia/compiler/factorized_mlp_form.h"
 #include "litert/vendors/nvidia/compiler/float_fused_attention.h"
@@ -6189,6 +6191,11 @@ Expected<bool> IsGatherSupported(const Op& op) {
          data.Weights().Bytes().size() <= kMaxGatherTableBytes;
 }
 
+// Whether the builder can read the filter of CONV_2D `op`, and its bias when
+// it has one, as the weights of a convolution layer (diffusion_conv_weights.h,
+// ClassifyConvFilter and IsConvBiasReadable).
+bool AreConv2dWeightsReadable(const Op& op);
+
 Expected<bool> IsConv2dSupported(const Op& op) {
   if (op.Inputs().size() < 2 || op.Inputs().size() > 3 ||
       op.Outputs().size() != 1) {
@@ -6198,7 +6205,7 @@ Expected<bool> IsConv2dSupported(const Op& op) {
                           IsStaticFloatTensor(op.Inputs()[0]));
   LITERT_ASSIGN_OR_RETURN(bool output_supported,
                           IsStaticFloatTensor(op.Outputs()[0]));
-  if (!input_supported || !output_supported || !op.Inputs()[1].HasWeights()) {
+  if (!input_supported || !output_supported || !AreConv2dWeightsReadable(op)) {
     return false;
   }
   if (op.Inputs().size() == 3 && !op.Inputs()[2].HasWeights()) {
@@ -7466,9 +7473,10 @@ class TensorRtGraphBuilder {
 
   // An LM-head or MoE-router producer and its single-consumer elementwise tail
   // (RESHAPE, CAST, soft-cap DIV/TANH/MUL by scalar, ADD/SUB of a float32
-  // constant such as a bias kept outside the projection) up to an FP32 logits
-  // tensor, lowered end-to-end in FP32 when the producer takes an eligible
-  // rows 1..8 GEMV path.
+  // constant such as a bias kept outside the projection, a last-axis
+  // CONCATENATION that appends other tensors to output logits) up to an FP32
+  // logits tensor, lowered end-to-end in FP32 when the producer takes an
+  // eligible rows 1..8 GEMV path.
   struct Fp32LogitsTailOp {
     LiteRtOp op = nullptr;
     LiteRtOpCode code = kLiteRtOpCodeTflCustom;
@@ -7477,6 +7485,8 @@ class TensorRtGraphBuilder {
     bool scalar_first = false;
     // The float32 constant operand of an ADD/SUB.
     LiteRtTensor constant = nullptr;
+    // The operands of a CONCATENATION behind the logits, in operand order.
+    std::vector<LiteRtTensor> concat_others;
     LiteRtTensor output = nullptr;
   };
   struct Fp32LogitsPlan {
@@ -7606,6 +7616,26 @@ class TensorRtGraphBuilder {
           *reject_reason = "producer output is not unquantized float";
           return false;
         }
+        // The tail is lowered with the producer, so what a CONCATENATION
+        // appends to the logits has to be lowered by then: a graph input, a
+        // constant, or the result of an op ordered before the producer.
+        for (const Fp32LogitsTailOp& tail_op : reversed_tail) {
+          for (const LiteRtTensor raw_other : tail_op.concat_others) {
+            const Tensor other(cur.ctx(), raw_other);
+            if (other.IsSubgraphInput() || other.HasWeights()) {
+              continue;
+            }
+            const auto other_def = other.GetDefiningOp();
+            const auto other_order_it =
+                other_def ? op_order_.find(other_def->Get()) : op_order_.end();
+            if (other_order_it == op_order_.end() ||
+                other_order_it->second >= def_order_it->second) {
+              *reject_reason =
+                  "concatenation operand is not ordered before the producer";
+              return false;
+            }
+          }
+        }
         plan->producer = def->Get();
         plan->producer_output = cur.Get();
         plan->target_tensor = target.Get();
@@ -7695,6 +7725,67 @@ class TensorRtGraphBuilder {
           if (!IsFloatLike(cur.ElementType()) ||
               cur.QTypeId() != kLiteRtQuantizationNone) {
             *reject_reason = "non-float add/sub input in logits tail";
+            return false;
+          }
+          break;
+        }
+        case kLiteRtOpCodeTflConcatenation: {
+          // Output logits followed on the last axis by other tensors, such as
+          // the final hidden state an omni decode step returns behind them:
+          // the logits stay in FP32 and the others are widened to FP32.
+          // Router logits keep their rule.
+          if (is_router) {
+            *reject_reason = "unsupported tail op";
+            return false;
+          }
+          const auto concat_inputs = def->Inputs();
+          int32_t axis = 0;
+          if (concat_inputs.size() < 2 || !HasNoFusedActivation(*def) ||
+              def->ctx()->get_concatenation_axis_option(def->Get(), &axis) !=
+                  kLiteRtStatusOk) {
+            *reject_reason = "unsupported concatenation in logits tail";
+            return false;
+          }
+          const auto static_dims = [](const Tensor& t) {
+            std::vector<int32_t> dims;
+            if (const auto type = t.RankedTensorType()) {
+              const auto layout_dims = type->Layout().Dimensions();
+              dims.assign(layout_dims.begin(), layout_dims.end());
+            }
+            return dims;
+          };
+          std::vector<std::vector<int32_t>> other_dims;
+          bool others_supported = true;
+          for (size_t i = 1; i < concat_inputs.size(); ++i) {
+            const Tensor& other = concat_inputs[i];
+            others_supported = others_supported &&
+                               IsFloatLike(other.ElementType()) &&
+                               other.QTypeId() == kLiteRtQuantizationNone &&
+                               byte_caches_.count(other.Get()) == 0 &&
+                               packed_int4_caches_.count(other.Get()) == 0 &&
+                               in_place_outputs_.count(other.Get()) == 0 &&
+                               transposed_caches_.count(other.Get()) == 0;
+            other_dims.push_back(static_dims(other));
+            step.concat_others.push_back(other.Get());
+          }
+          if (!others_supported) {
+            *reject_reason =
+                "concatenation operand is not unquantized float or is a cache "
+                "tensor";
+            return false;
+          }
+          if (!LogitsPrefixConcatAxis(static_dims(concat_inputs[0]), other_dims,
+                                      static_dims(cur), axis)
+                   .has_value()) {
+            *reject_reason =
+                "concatenation is not logits followed by other tensors on the "
+                "last axis";
+            return false;
+          }
+          cur = concat_inputs[0];
+          if (!IsFloatLike(cur.ElementType()) ||
+              cur.QTypeId() != kLiteRtQuantizationNone) {
+            *reject_reason = "non-float concatenation input in logits tail";
             return false;
           }
           break;
@@ -8015,6 +8106,56 @@ class TensorRtGraphBuilder {
           layer->setName(KeepName(
               UniqueName((is_add ? "fp32_logits_add_" : "fp32_logits_sub_") +
                          std::to_string(out_tensor.TensorIndex()))));
+          cur = layer->getOutput(0);
+          break;
+        }
+        case kLiteRtOpCodeTflConcatenation: {
+          // The FP32 logits first, then the other operands at their lowered
+          // values, widened to FP32.
+          std::vector<nvinfer1::ITensor*> inputs;
+          inputs.reserve(step.concat_others.size() + 1);
+          inputs.push_back(cur);
+          for (const LiteRtTensor raw_other : step.concat_others) {
+            const Tensor other_tensor(ctx, raw_other);
+            LITERT_ASSIGN_OR_RETURN(auto* other,
+                                    GetExactFp32Tensor(other_tensor));
+            if (other == nullptr) {
+              LITERT_ASSIGN_OR_RETURN(other, GetTensor(other_tensor));
+              LITERT_ASSIGN_OR_RETURN(
+                  other, AddCastTensor(other, nvinfer1::DataType::kFLOAT));
+            }
+            inputs.push_back(other);
+          }
+          const int32_t axis = cur->getDimensions().nbDims - 1;
+          for (nvinfer1::ITensor* input : inputs) {
+            if (input->getType() != nvinfer1::DataType::kFLOAT ||
+                input->getDimensions().nbDims != axis + 1) {
+              return Error(kLiteRtStatusErrorCompilation,
+                           "Unexpected FP32 logits concatenation operand");
+            }
+          }
+          // Rows above one over plugin outputs take the CUDA concatenation
+          // (see MaybeAddConcatLastAxisPlugin), as LowerConcatenation does.
+          LITERT_ASSIGN_OR_RETURN(
+              auto maybe_concat,
+              MaybeAddConcatLastAxisPlugin(
+                  inputs, axis, /*allow_partial_plugin_match=*/true,
+                  "LiteRtNvidiaConcatLastAxis_t" +
+                      std::to_string(out_tensor.TensorIndex())));
+          if (maybe_concat.has_value()) {
+            cur = *maybe_concat;
+            break;
+          }
+          auto* layer = network_->addConcatenation(
+              inputs.data(), static_cast<int32_t>(inputs.size()));
+          if (layer == nullptr || layer->getOutput(0) == nullptr) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "Failed to add FP32 logits concatenation layer");
+          }
+          layer->setAxis(axis);
+          layer->setName(
+              KeepName(UniqueName("fp32_logits_concat_" +
+                                  std::to_string(out_tensor.TensorIndex()))));
           cur = layer->getOutput(0);
           break;
         }
@@ -21855,33 +21996,16 @@ class TensorRtGraphBuilder {
     const int out_channels = filter_dims[0];
     const int kernel_h = filter_dims[1];
     const int kernel_w = filter_dims[2];
-    LITERT_ASSIGN_OR_RETURN(auto kernel_weights,
-                            MakeConv2dWeightsOihw(op.Inputs()[1]));
+    LITERT_ASSIGN_OR_RETURN(auto kernel_weights, MakeConv2dKernelWeights(op));
     nvinfer1::Weights bias_weights{};
     if (op.Inputs().size() == 3) {
       LITERT_ASSIGN_OR_RETURN(bias_weights, MakeWeights(op.Inputs()[2]));
     }
-    if (UseDiffusionFp16Conv(std::getenv(kPartitionPolicyEnv),
-                             CurrentDiffusionActivations(),
-                             std::getenv(kDiffusionFp16ConvEnv)) &&
-        kernel_weights.type == nvinfer1::DataType::kFLOAT &&
-        (bias_weights.values == nullptr ||
-         bias_weights.type == nvinfer1::DataType::kFLOAT)) {
-      const auto to_fp16 = [&](nvinfer1::Weights* weights) {
-        if (weights->values == nullptr || weights->count <= 0) {
-          return;
-        }
-        const size_t count = static_cast<size_t>(weights->count);
-        owned_weights_.emplace_back(count * sizeof(uint16_t));
-        auto& storage = owned_weights_.back();
-        ConvertFloat32ToFp16Bits(static_cast<const float*>(weights->values),
-                                 count,
-                                 reinterpret_cast<uint16_t*>(storage.data()));
-        weights->type = nvinfer1::DataType::kHALF;
-        weights->values = storage.data();
-      };
-      to_fp16(&kernel_weights);
-      to_fp16(&bias_weights);
+    if (DiffusionPolicyRequested()) {
+      // One type for the kernel and the bias, whatever each is stored in:
+      // FLOAT16 where convolutions compute in it (UseDiffusionFp16Conv), else
+      // FLOAT32.
+      UnifyDiffusionConvWeightTypes(&kernel_weights, &bias_weights);
     }
 
     // TensorRT wants the input of a convolution in the type of its filter.
@@ -31561,7 +31685,20 @@ class TensorRtGraphBuilder {
         }
         return LowerEmbeddingLookup(op);
       case kLiteRtOpCodeTflDepthwiseConv2d:
+        if (IsDiffusionDepthwiseConv2d(op)) {
+          return LowerDiffusionDepthwiseConv2d(op);
+        }
         return LowerDepthwiseConv2d(op);
+      case kLiteRtOpCodeTflTransposeConv:
+        return LowerDiffusionTransposeConv(op);
+      case kLiteRtOpCodeTflFloor:
+      case kLiteRtOpCodeTflCeil:
+      case kLiteRtOpCodeTflLeakyRelu:
+      case kLiteRtOpCodeTflPad:
+      case kLiteRtOpCodeTflStridedSlice:
+      case kLiteRtOpCodeTflReverseV2:
+      case kLiteRtOpCodeTflAveragePool2d:
+        return LowerDiffusionTensorOp(op);
       case kLiteRtOpCodeTflSum:
         return LowerSum(op);
       case kLiteRtOpCodeTflMean:
@@ -31881,6 +32018,12 @@ class TensorRtGraphBuilder {
   // megakernel's lowering, as members of this builder.
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.inc"
 
+  // The tensor ops and the convolutions of the diffusion partition policy
+  // (diffusion_tensor_ops.h, diffusion_conv_weights.h), as members of this
+  // builder.
+#include "litert/vendors/nvidia/compiler/diffusion_conv_lowering.inc"
+#include "litert/vendors/nvidia/compiler/diffusion_tensor_ops_lowering.inc"
+
   // The lowerings of the odml.rotated_linear composite and of the forms of
   // the "moe" custom op of moe_ext_op.h, as members of this builder.
 #include "litert/vendors/nvidia/compiler/blockwise_int8_fc_lowering.inc"
@@ -31897,6 +32040,10 @@ class TensorRtGraphBuilder {
 
 bool IsFactorizedMlpProduct(const Op& op) {
   return TensorRtGraphBuilder::IsFactorizedMlpProductOp(op);
+}
+
+bool AreConv2dWeightsReadable(const Op& op) {
+  return TensorRtGraphBuilder::HasConv2dWeightSources(op);
 }
 
 }  // namespace
@@ -32045,6 +32192,22 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflDepthwiseConv2d:
       result = IsDepthwiseConv2dSupported(op);
+      if (result.HasValue() && !result.Value()) {
+        result = TensorRtGraphBuilder::IsDiffusionDepthwiseConv2d(op);
+      }
+      break;
+    case kLiteRtOpCodeTflTransposeConv:
+      result =
+          TensorRtGraphBuilder::DiffusionTransposeConvPlanOf(op).has_value();
+      break;
+    case kLiteRtOpCodeTflFloor:
+    case kLiteRtOpCodeTflCeil:
+    case kLiteRtOpCodeTflLeakyRelu:
+    case kLiteRtOpCodeTflPad:
+    case kLiteRtOpCodeTflStridedSlice:
+    case kLiteRtOpCodeTflReverseV2:
+    case kLiteRtOpCodeTflAveragePool2d:
+      result = TensorRtGraphBuilder::IsDiffusionTensorOpSupported(op);
       break;
     case kLiteRtOpCodeTflSum:
       result = IsSumSupported(op);
